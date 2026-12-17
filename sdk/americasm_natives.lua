@@ -1934,29 +1934,33 @@ function GetAspectRatio(physical) end
 
 --- [client] Calls any game native by its 64-bit hash on the game's script thread and returns its first result as an integer (also for handles and booleans as 0/1). Arguments: integers, floats, booleans, strings, vectors ({x, y, z}, two slots) and PointerValue*() out-arguments, whose values come back after the result. Errors for an unknown hash.
 ---@param hash integer|string Native hash, as an integer or "0x..." text.
----@param ... any The native's arguments (at most 24).
+---@param ... any Up to 24 arguments passed to the native, excluding the hash.
 ---@return integer, ...
 function InvokeNative(hash, ...) end
 
 --- [client] InvokeNative, with the result read as a float.
 ---@param hash integer|string Native hash.
+---@param ... any Up to 24 arguments passed to the native, excluding the hash.
 ---@return number, ...
-function InvokeNativeFloat(hash) end
+function InvokeNativeFloat(hash, ...) end
 
 --- [client] InvokeNative, with the result read as a boolean.
 ---@param hash integer|string Native hash.
+---@param ... any Up to 24 arguments passed to the native, excluding the hash.
 ---@return boolean, ...
-function InvokeNativeBool(hash) end
+function InvokeNativeBool(hash, ...) end
 
 --- [client] InvokeNative, with the result read as a vector (two slots: x, y then z).
 ---@param hash integer|string Native hash.
+---@param ... any Up to 24 arguments passed to the native, excluding the hash.
 ---@return table, ...
-function InvokeNativeVector(hash) end
+function InvokeNativeVector(hash, ...) end
 
 --- [client] InvokeNative, with the result read as a pointer to text (nil when unreadable).
 ---@param hash integer|string Native hash.
+---@param ... any Up to 24 arguments passed to the native, excluding the hash.
 ---@return string?, ...
-function InvokeNativeString(hash) end
+function InvokeNativeString(hash, ...) end
 
 --- [client] Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.
 ---@param prompt integer Prompt handle from UiPromptRegisterBegin.

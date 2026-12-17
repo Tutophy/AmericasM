@@ -4065,7 +4065,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             },
         ],
         returns: "nil",
-        example: "DrawSprite('my_tv', 'screen', 0.8, 0.2, 0.3, 0.3, 0.0, 255, 255, 255, 255)",
+        example: "DrawSprite('my_tv', 'screen', 0.8, 0.2, 0.3, 0.3, 0.0)",
     },
     ApiDocEntry {
         name: "SetDuiWorldQuad",
@@ -4478,7 +4478,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             },
         ],
         returns: "nil",
-        example: "SetDrawOrigin(c.x, c.y, c.z + 1.0, 0)\nSetTextCentre(true)\nBeginTextCommandDisplayText('STRING')\nAddTextComponentString('Hello')\nEndTextCommandDisplayText(0.0, 0.0)\nClearDrawOrigin()",
+        example: "SetDrawOrigin(c.x, c.y, c.z + 1.0)\nSetTextCentre(true)\nBeginTextCommandDisplayText('STRING')\nAddTextComponentString('Hello')\nEndTextCommandDisplayText(0.0, 0.0)\nClearDrawOrigin()",
     },
     ApiDocEntry {
         name: "ClearDrawOrigin",
@@ -4525,7 +4525,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             ApiParamDoc {
                 name: "...",
                 lua_type: "any",
-                description: "The native's arguments (at most 24).",
+                description: "Up to 24 arguments passed to the native, excluding the hash.",
             },
         ],
         returns: "integer, ...",
@@ -4540,6 +4540,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             name: "hash",
             lua_type: "integer|string",
             description: "Native hash.",
+        },
+        ApiParamDoc {
+            name: "...",
+            lua_type: "any",
+            description: "Up to 24 arguments passed to the native, excluding the hash.",
         }],
         returns: "number, ...",
         example: "local v = InvokeNativeFloat('0xb6ffecab2549fe11')",
@@ -4553,6 +4558,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             name: "hash",
             lua_type: "integer|string",
             description: "Native hash.",
+        },
+        ApiParamDoc {
+            name: "...",
+            lua_type: "any",
+            description: "Up to 24 arguments passed to the native, excluding the hash.",
         }],
         returns: "boolean, ...",
         example: "local yes = InvokeNativeBool(hash, entity)",
@@ -4566,6 +4576,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             name: "hash",
             lua_type: "integer|string",
             description: "Native hash.",
+        },
+        ApiParamDoc {
+            name: "...",
+            lua_type: "any",
+            description: "Up to 24 arguments passed to the native, excluding the hash.",
         }],
         returns: "table, ...",
         example: "local pos = InvokeNativeVector(hash, entity) -- pos.x, pos.y, pos.z",
@@ -4579,9 +4594,14 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             name: "hash",
             lua_type: "integer|string",
             description: "Native hash.",
+        },
+        ApiParamDoc {
+            name: "...",
+            lua_type: "any",
+            description: "Up to 24 arguments passed to the native, excluding the hash.",
         }],
         returns: "string?, ...",
-        example: "local name = InvokeNativeString(hash, ...)",
+        example: "local name = InvokeNativeString(hash, entity)",
     },
     ApiDocEntry {
         name: "UiPromptSetText",
@@ -4635,3 +4655,4 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "print(GetNativeCount())",
     },
 ];
+
