@@ -4,6 +4,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_browser::{ApplicationStatus, FormFieldType};
 use americasm_installer::hub::HubServerEntry;
+use americasm_installer::hub::language::{
+    LANGUAGE_FILTERS, language_chip, language_country, language_detail,
+};
 use americasm_installer::hub::alerts::{
     AlertBannerViewModel, AvailabilityAlertKind, JoinConfirmationViewModel,
 };
@@ -317,7 +320,96 @@ pub fn paint(st: &mut State, g: &mut Gfx) {
     };
     topbar(st, g, main_x, main_w, solid);
     rail(st, g, h, rw);
+    if st.bug_consent == americasm_installer::bug_report::Consent::Ask && st.installed() {
+        bug_consent_popup(st, g, w, h);
+    }
     toasts(st, g);
+}
+
+/// One-time question: send anonymous bug reports? Covers the whole window until answered.
+fn bug_consent_popup(st: &mut State, g: &mut Gfx, w: f32, h: f32) {
+    // Only the popup's buttons can be clicked while it is open.
+    st.hits.clear();
+    g.fill(R::new(0.0, 0.0, w, h), BG_INSET.a(0.78));
+
+    let cw = (w - 64.0).clamp(320.0, 640.0);
+    let pad = 30.0;
+    let iw = cw - pad * 2.0;
+    let title = "Help us fix bugs faster?";
+    let intro = "When the game crashes, or a script, a native or an in-game page stops working, \
+the launcher can send an anonymous report to the AmericasM developers.";
+    let sent = "The error and the log lines around it, the script stack trace, \
+AmericasM and Windows version, memory size, and what broke and when.";
+    let never = "Your name, IP address, player ID, Windows user or PC name, \
+server address, passwords or tokens.";
+    let foot = "You can turn this on or off at any time in Settings \u{2192} Help.";
+    let body_t = ts::BODY.wrap(1.5);
+    let small_t = ts::SMALL.wrap(1.45);
+    let title_t = ts::H2;
+    let col_w = iw - 28.0;
+    let h_intro = g.measure(intro, body_t, iw).1;
+    let h_sent = g.measure(sent, body_t, col_w).1;
+    let h_never = g.measure(never, body_t, col_w).1;
+    let h_foot = g.measure(foot, small_t, iw).1;
+    let card_h = pad + 30.0 + 16.0 + h_intro + 18.0
+        + 22.0 + h_sent + 12.0
+        + 22.0 + h_never + 16.0
+        + h_foot + 24.0 + 44.0 + pad;
+    let card_r = R::new(
+        ((w - cw) / 2.0).round(),
+        ((h - card_h) / 2.0).max(16.0).round(),
+        cw,
+        card_h,
+    );
+    ui::paint_card(g, card_r, 16.0);
+    g.round(R::new(card_r.x, card_r.y + 18.0, 4.0, card_h - 36.0), 2.0, ui::BLUE);
+
+    let x = card_r.x + pad;
+    let mut y = card_r.y + pad;
+    icon(g, Icon::Shield, x, y + 3.0, 24.0, ui::BLUE);
+    g.text(title, R::new(x + 36.0, y, iw - 36.0, 30.0), left(title_t), TEXT);
+    y += 30.0 + 16.0;
+    g.text(intro, R::new(x, y, iw, h_intro + 4.0), body_t, TEXT_2);
+    y += h_intro + 18.0;
+
+    g.text("SENT", R::new(x, y, iw, 18.0), left(ts::EYEBROW), OK);
+    y += 22.0;
+    icon(g, Icon::Check, x, y + 2.0, 18.0, OK);
+    g.text(sent, R::new(x + 28.0, y, col_w, h_sent + 4.0), body_t, TEXT);
+    y += h_sent + 12.0;
+
+    g.text("NEVER SENT", R::new(x, y, iw, 18.0), left(ts::EYEBROW), WARN);
+    y += 22.0;
+    icon(g, Icon::Lock, x, y + 2.0, 18.0, WARN);
+    g.text(never, R::new(x + 28.0, y, col_w, h_never + 4.0), body_t, TEXT);
+    y += h_never + 16.0;
+
+    g.text(foot, R::new(x, y, iw, h_foot + 4.0), small_t, TEXT_3);
+    y += h_foot + 24.0;
+
+    let right = card_r.right() - pad;
+    let bl = button_rtl(
+        st,
+        g,
+        Id::BugConsentYes,
+        right,
+        y,
+        44.0,
+        "Send anonymous reports",
+        Some(Icon::Check),
+        BtnKind::Primary,
+    );
+    button_rtl(
+        st,
+        g,
+        Id::BugConsentNo,
+        bl - 10.0,
+        y,
+        44.0,
+        "No thanks",
+        None,
+        BtnKind::Secondary,
+    );
 }
 
 fn scrollbar(st: &mut State, g: &mut Gfx, scroll: f32) {
@@ -422,27 +514,15 @@ fn rail(st: &mut State, g: &mut Gfx, h: f32, rw: f32) {
     let ay = st.anim.to(&Id::Nav(Page::Home), 9, target_y, 18.0);
     let active_r = R::new(pad_x, ay, rw - pad_x * 2.0, item_h);
     g.round(active_r, 10.0, BG_SURFACE);
-    g.gradient(
-        active_r,
-        10.0,
-        (active_r.x, active_r.y),
-        (active_r.right(), active_r.y),
-        &[(0.0, GREEN.a(0.22)), (0.7, GREEN.a(0.03)), (1.0, GREEN.a(0.0))],
-    );
+    g.round(active_r, 10.0, GREEN.a(0.14));
     g.round_stroke(active_r, 10.0, BORDER, 1.0);
     g.fill(
         R::new(active_r.x + 10.0, active_r.y + 1.0, (active_r.w - 20.0).max(0.0), 1.0),
         TOP_HIGHLIGHT,
     );
-    // Crisp #5B8E1C -> #73B324 vertical active indicator bar.
+    // Flat #73B324 active indicator bar.
     let bar_r = R::new(active_r.x + 2.0, active_r.y + 9.0, 3.5, active_r.h - 18.0);
-    g.gradient(
-        bar_r,
-        1.75,
-        (bar_r.x, bar_r.y),
-        (bar_r.x, bar_r.bottom()),
-        &[(0.0, GREEN_HI), (1.0, GREEN)],
-    );
+    g.round(bar_r, 1.75, GREEN_HI);
 
     let (srv_count, _) = st.online_counts();
     for (i, (page, label, ic)) in items.iter().enumerate() {
@@ -844,9 +924,9 @@ fn onboarding_card(st: &mut State, g: &mut Gfx, r: R) -> f32 {
     ui::chip(g, &progress, hx + tw + 12.0, hy + 1.0, pfg, pbg);
 
     let subtitle = if all_done {
-        "Everything is in place. Click Continue whenever you're ready to jump in."
+        "All set. Click Continue to play."
     } else {
-        "Complete these three quick steps once. Singleplayer saves are never touched."
+        "Do these three steps once. Your singleplayer saves are never touched."
     };
     g.text(
         subtitle,
@@ -881,7 +961,7 @@ fn onboarding_card(st: &mut State, g: &mut Gfx, r: R) -> f32 {
             .as_deref()
             .map_or_else(|| "AmericasM ready".to_owned(), |v| format!("v{v} ready"))
     } else {
-        "Verify isolated MP files & jump straight in.".to_owned()
+        "Check the multiplayer files and start playing.".to_owned()
     };
 
     let steps: [(bool, &str, &str, bool, Id, &str, Icon); 3] = [
@@ -1013,59 +1093,22 @@ fn hero(st: &mut State, g: &mut Gfx, r: R) {
         let zoom = 1.05 - 0.05 * e;
         g.image_cover(img, r, 0.58, 0.56, zoom, 1.0);
     }
-    let eased = |n: usize, f: &dyn Fn(f32) -> C| -> Vec<(f32, C)> {
-        (0..=n)
-            .map(|i| {
-                let t = i as f32 / n as f32;
-                (t, f(t))
-            })
-            .collect()
-    };
-    // Balanced cinematic scrim: dark left editorial zone + clean bottom blend into #1B222C.
+    // Flat scrim: dark left editorial zone with a darker top and bottom band into #1B222C.
     g.fill(r, BG_RAIL.a(0.28));
     let top_h = 130.0f32.min(r.h * 0.36);
-    let stops = eased(10, &|t| BG_RAIL.a(0.75 * (1.0 - t) * (1.0 - t)));
-    g.gradient(
-        R::new(r.x, r.y, r.w, top_h),
-        0.0,
-        (0.0, r.y),
-        (0.0, r.y + top_h),
-        &stops,
-    );
+    g.fill(R::new(r.x, r.y, r.w, top_h), BG_RAIL.a(0.34));
     let left_w = r.w * 0.72;
-    let stops = eased(14, &|t| {
-        let k = 1.0 - t;
-        BG_RAIL.a(0.84 * k * k * (3.0 - 2.0 * k))
-    });
-    g.gradient(
-        R::new(r.x, r.y, left_w, r.h),
-        0.0,
-        (r.x, 0.0),
-        (r.x + left_w, 0.0),
-        &stops,
-    );
+    g.fill(R::new(r.x, r.y, left_w, r.h), BG_RAIL.a(0.46));
     let bot_h = r.h * 0.44;
-    let stops = eased(14, &|t| BG_CANVAS.a(t * t * (3.0 - 2.0 * t)));
-    g.gradient(
+    g.fill(
         R::new(r.x, r.bottom() - bot_h, r.w, bot_h + 1.0),
-        0.0,
-        (0.0, r.bottom() - bot_h),
-        (0.0, r.bottom()),
-        &stops,
+        BG_CANVAS.a(0.55),
     );
     g.dither(r, 1.0);
     // Subtle logo-green bottom edge accent bar across the hero seam.
-    g.gradient(
+    g.fill(
         R::new(r.x, r.bottom() - 2.0, r.w, 2.0),
-        0.0,
-        (r.x, 0.0),
-        (r.right(), 0.0),
-        &[
-            (0.0, GREEN_DEEP.a(0.9)),
-            (0.28, GREEN.a(0.95)),
-            (0.52, GREEN_HI.a(0.75)),
-            (1.0, BORDER.a(0.35)),
-        ],
+        GREEN.a(0.85),
     );
     g.pop_clip();
 
@@ -1136,7 +1179,7 @@ fn hero(st: &mut State, g: &mut Gfx, r: R) {
 
     let desc_y = title_y + mark_sz + 24.0;
     g.text(
-        "Encrypted community worlds, proximity voice, and isolated multiplayer profiles.",
+        "Community servers, proximity voice, and multiplayer data kept apart from your story saves.",
         R::new(col_x, desc_y, left_max_w.min(540.0), 40.0),
         T::new(14.5, Weight::Regular).wrap(1.45),
         TEXT_2,
@@ -1217,13 +1260,7 @@ fn hero(st: &mut State, g: &mut Gfx, r: R) {
         g.round(cr, 14.0, BG_TOPBAR.a(0.90));
         g.round_stroke(cr, 14.0, BORDER, 1.0);
         // Subtle 2px logo-green top bar inside the Continue Playing card.
-        g.gradient(
-            R::new(cr.x + 14.0, cr.y + 1.0, cr.w - 28.0, 2.0),
-            1.0,
-            (cr.x, cr.y),
-            (cr.right(), cr.y),
-            &[(0.0, GREEN), (0.65, GREEN_HI), (1.0, GREEN_DEEP)],
-        );
+        g.round(R::new(cr.x + 14.0, cr.y + 1.0, cr.w - 28.0, 2.0), 1.0, GREEN);
 
         let pad = 18.0;
         icon(g, Icon::Clock, cr.x + pad, cr.y + 16.0, 14.0, GREEN_HI);
@@ -1371,27 +1408,12 @@ fn featured_servers(st: &mut State, g: &mut Gfx, x: f32, y: f32, w: f32) -> f32 
                 g.image_cover(img, br, 0.5, 0.45, 1.0 + 0.04 * hv, 1.0);
                 if banner.is_none() {
                     g.fill(br, BG_RAIL.a(0.55));
-                    g.gradient(
-                        br,
-                        0.0,
-                        (br.x, br.y),
-                        (br.right(), br.bottom()),
-                        &[(0.0, tint.a(0.32)), (1.0, GREEN_DEEP.a(0.18))],
-                    );
+                    g.fill(br, tint.a(0.16));
                 }
             } else {
                 g.fill(br, BG_SIDEBAR);
             }
-            g.gradient(
-                br,
-                0.0,
-                (0.0, br.y + 18.0),
-                (0.0, br.bottom()),
-                &[
-                    (0.0, BG_SURFACE.a(0.0)),
-                    (1.0, BG_SURFACE.mix(BG_SURFACE_HI, hv * 0.45)),
-                ],
-            );
+            g.fill(br, BG_SURFACE.a(0.28));
             g.pop_layer();
         }
         g.round_stroke(cr, 14.0, BORDER.mix(GREEN_HI.a(0.7), hv), 1.0);
@@ -1723,6 +1745,8 @@ fn servers(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     let mut y = y0 + 28.0;
 
     let rows = st.filtered();
+    st.lang_tip = None;
+    st.lang_chips.clear();
     let (online_servers, online_players) = st.online_counts();
     let sub = if st.refreshing && !st.refreshed_once && st.entries.is_empty() {
         "Looking for servers…".to_owned()
@@ -1820,13 +1844,7 @@ fn servers(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         let ax = st.anim.to(&Id::Filter(0), 9, sel.x, 18.0);
         let aw = st.anim.to(&Id::Filter(0), 8, sel.w, 18.0);
         let active_pill = R::new(ax, sel.y, aw, sel.h);
-        g.gradient(
-            active_pill,
-            8.0,
-            (active_pill.x, active_pill.y),
-            (active_pill.x, active_pill.bottom()),
-            &[(0.0, GREEN), (1.0, GREEN_DEEP)],
-        );
+        g.round(active_pill, 8.0, GREEN);
         g.round_stroke(active_pill, 8.0, GREEN_HI.a(0.45), 1.0);
         for (i, rr, text) in &filter_rects {
             let id = Id::Filter(*i as u8);
@@ -1937,6 +1955,7 @@ fn servers(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         sx += *bw + 2.0;
     }
     y += fh + 18.0;
+    y = language_pills(st, g, x, y, w);
 
     if let Some(issue) = st.discovery_issue {
         let ir = R::new(x, y, w, 36.0);
@@ -1980,7 +1999,67 @@ fn servers(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         g.pop_layer();
     }
     g.round_stroke(panel, 12.0, BORDER, 1.0);
+    if let Some((tip, chip)) = st.lang_tip.take() {
+        let t = T::new(12.5, Weight::Medium);
+        let tw = g.measure(&tip, t, 300.0).0 + 18.0;
+        let tr = R::new(chip.x, chip.y - 30.0, tw, 26.0);
+        g.shadow(tr, 7.0, 0.5, 8.0);
+        g.round(tr, 7.0, BG_SURFACE_HI);
+        g.round_stroke(tr, 7.0, BORDER, 1.0);
+        g.text(&tip, tr, t.center(), TEXT);
+    }
     y + 40.0 - y0
+}
+
+/// The language pills under the toolbar: every server, one pill per common language, other
+/// languages, and servers that set none (international). Short labels on narrow windows.
+fn language_pills(st: &mut State, g: &mut Gfx, x: f32, y: f32, w: f32) -> f32 {
+    let fh = 30.0;
+    let t = ts::SMALL_M;
+    let pill_texts = |g: &mut Gfx, st: &State, short: bool| -> Vec<(String, f32)> {
+        LANGUAGE_FILTERS
+            .iter()
+            .map(|(label, abbr, kind)| {
+                let name = if short { *abbr } else { *label };
+                let text = format!("{name}  {}", st.language_count(*kind));
+                let pw = g.measure(&text, t, 240.0).0 + 22.0;
+                (text, pw)
+            })
+            .collect()
+    };
+    let mut texts = pill_texts(g, st, false);
+    if texts.iter().map(|(_, pw)| pw + 3.0).sum::<f32>() + 8.0 > w {
+        texts = pill_texts(g, st, true);
+    }
+    let track_w = (texts.iter().map(|(_, pw)| pw + 3.0).sum::<f32>() + 5.0).min(w);
+    let track = R::new(x, y - 3.0, track_w, fh + 6.0);
+    g.round(track, 10.0, BG_INSET);
+    g.round_stroke(track, 10.0, BORDER, 1.0);
+    let sel = st.lang_filter.min(LANGUAGE_FILTERS.len() - 1);
+    let mut px = x + 4.0;
+    for (i, (text, pw)) in texts.iter().enumerate() {
+        let rr = R::new(px, y, *pw, fh);
+        px += pw + 3.0;
+        if rr.right() > x + w {
+            break;
+        }
+        let id = Id::LangFilter(i as u8);
+        hit(st, id.clone(), rr);
+        let hv = hover(st, &id);
+        let active = i == sel;
+        if active {
+            g.round(rr, 7.5, BG_SURFACE_HI);
+            g.round_stroke(rr, 7.5, GREEN_HI.a(0.45), 1.0);
+        } else if hv > 0.01 {
+            g.round(rr, 7.5, BG_SURFACE.a(hv * 0.7));
+        }
+        let c = if active { WHITE } else { TEXT_3.mix(TEXT, hv) };
+        g.text(text, rr, t.center(), c);
+        if focused(st, &id) {
+            g.round_stroke(rr, 7.5, ui::BLUE, 2.0);
+        }
+    }
+    y + fh + 18.0
 }
 
 fn search_box(st: &mut State, g: &mut Gfx, r: R) {
@@ -2013,16 +2092,9 @@ fn skeleton_row(st: &mut State, g: &mut Gfx, r: R) {
     g.round(r, 14.0, BG_SURFACE.a(0.6));
     let shim_x = r.x - 300.0 + (r.w + 600.0) * t;
     if g.push_round_clip(r, 14.0) {
-        g.gradient(
+        g.fill(
             R::new(shim_x - 200.0, r.y, 400.0, r.h),
-            0.0,
-            (shim_x - 200.0, 0.0),
-            (shim_x + 200.0, 0.0),
-            &[
-                (0.0, C::rgb(255, 255, 255).a(0.0)),
-                (0.5, C::rgb(255, 255, 255).a(0.05)),
-                (1.0, C::rgb(255, 255, 255).a(0.0)),
-            ],
+            C::rgb(255, 255, 255).a(0.04),
         );
         g.pop_layer();
     }
@@ -2054,7 +2126,7 @@ fn empty_servers(st: &mut State, g: &mut Gfx, x: f32, y: f32, w: f32) -> f32 {
         )
     } else if st.hide_empty || st.hide_full {
         (
-            "No servers match your active toggles",
+            "No servers match your toggles",
             "Turn off Hide Empty or Hide Full to see more servers.",
         )
     } else {
@@ -2275,9 +2347,17 @@ fn server_row(st: &mut State, g: &mut Gfx, i: usize, e: &HubServerEntry, rr: R) 
     let name = e.display_name().to_owned();
     let trust = ServerTrustBadges::from_entry(e);
     let whitelisted = is_whitelisted(e);
+    // The server's language, for servers from the internet list (`sets locale`).
+    let lang = e.listed.then(|| {
+        let (flag, label, tip) = language_chip(e.locale.as_deref());
+        let text = format!("{flag}  {label}");
+        let cw = g.measure(&text, T::new(12.0, Weight::Semi), 300.0).0 + 18.0;
+        (text, cw, tip)
+    });
     let marks_w = if trust.verified_identity { 22.0 } else { 0.0 }
         + if whitelisted { 20.0 } else { 0.0 }
-        + if e.lan { 46.0 } else { 0.0 };
+        + if e.lan { 46.0 } else { 0.0 }
+        + lang.as_ref().map_or(0.0, |(_, cw, _)| cw + 6.0);
     let (nw, _) = g.measure(&name, name_t, tw);
     let nw = nw.min((tw - marks_w).max(tw * 0.6));
     g.text(&name, R::new(tx, ty, nw + 2.0, 22.0), left(name_t), WHITE);
@@ -2291,7 +2371,18 @@ fn server_row(st: &mut State, g: &mut Gfx, i: usize, e: &HubServerEntry, rr: R) 
         bx += 20.0;
     }
     if e.lan && bx + 40.0 <= tx + tw {
-        ui::chip(g, "LAN", bx, ty, SILVER, SILVER.a(0.12));
+        bx += ui::chip(g, "LAN", bx, ty, SILVER, SILVER.a(0.12)) + 6.0;
+    }
+    if let Some((text, cw, tip)) = lang
+        && bx + cw <= tx + tw
+    {
+        ui::chip(g, &text, bx, ty, TEXT_2, BG_SURFACE_HI);
+        let chip = R::new(bx, ty, cw, 22.0);
+        st.lang_chips.push(chip);
+        let visible = st.clip.is_none_or(|c| c.contains(st.mouse.0, st.mouse.1));
+        if visible && chip.contains(st.mouse.0, st.mouse.1) {
+            st.lang_tip = Some((tip, chip));
+        }
     }
     ty += 22.0;
     g.text(&desc, R::new(tx, ty + 1.0, tw, 18.0), desc_t, desc_c);
@@ -2588,24 +2679,23 @@ fn resources_section(info: Option<&ServerInfoState>, now_unix: u64) -> Resources
             "Not received from this server yet. The list appears after the server's next update.",
         );
     }
+    // Only the resources the server runs: a stopped one is not part of the server.
     let started = d.started_resources();
-    let stopped = d.resources.len() - started;
     let synced = ago_text(now_unix, d.synced_unix.unwrap_or(0));
     let note = if d.resource_status == ResourceListStatus::Stale {
-        format!("Last synced {synced}. {started} started.")
-    } else if stopped > 0 {
-        format!("{started} started, {stopped} stopped · synced {synced}")
+        format!("Last synced {synced}. {started} running.")
     } else {
-        format!("{started} started · synced {synced}")
+        format!("{started} running · synced {synced}")
     };
     ResourcesSection {
         note: Some(note),
         items: d
             .resources
             .iter()
+            .filter(|r| r.started)
             .map(|r| (r.name.clone(), r.started))
             .collect(),
-        count: Some(d.resources.len().to_string()),
+        count: Some(started.to_string()),
     }
 }
 
@@ -2687,45 +2777,18 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     };
     let f = detail_frame(st.view, x, w, y0);
 
-    // Banner: the server's own image, else a dark gradient band; fades into the page.
+    // Banner: the server's own image, else a flat dark band.
     let br = f.banner;
     let m = monogram_for_server(&e.name, &e.endpoint);
     let tint = C::from_colorref(m.fg_color);
     match sc.banner_url.as_deref().and_then(|u| st.media_image(u)) {
         Some(img) => g.image_cover(img, br, 0.5, 0.5, 1.0, 1.0),
         None => {
-            g.gradient(
-                br,
-                0.0,
-                (br.x, br.y),
-                (br.right(), br.bottom()),
-                &[
-                    (0.0, ui::hex(0x1A2A3C)),
-                    (0.55, ui::hex(0x203042)),
-                    (1.0, ui::hex(0x1F3A22)),
-                ],
-            );
-            g.gradient(
-                br,
-                0.0,
-                (br.x, br.y),
-                (br.right(), br.y),
-                &[(0.0, tint.a(0.0)), (1.0, tint.a(0.14))],
-            );
+            g.fill(br, ui::hex(0x1E2E3A));
+            g.fill(br, tint.a(0.10));
         }
     }
-    g.gradient(
-        br,
-        0.0,
-        (0.0, br.y),
-        (0.0, br.bottom()),
-        &[
-            (0.0, BG_CANVAS.a(0.55)),
-            (0.3, BG_CANVAS.a(0.0)),
-            (0.5, BG_CANVAS.a(0.0)),
-            (1.0, BG_CANVAS),
-        ],
-    );
+    g.fill(br, BG_CANVAS.a(0.35));
 
     // Back pill and breadcrumb over the banner.
     let back_t = T::new(14.0, Weight::Semi);
@@ -2821,6 +2884,12 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         }
         None => {}
     }
+    facts.push(sep.clone());
+    facts.push((
+        language_country(e.locale.as_deref()),
+        TEXT_2,
+        Weight::Regular,
+    ));
     if trust.verified_identity {
         facts.push(sep.clone());
         facts.push(("Verified".to_owned(), OK, Weight::Regular));
@@ -3030,6 +3099,9 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     if let Some(p) = profile {
         rows.push(detail_row("Profile", p));
     }
+    if e.listed {
+        rows.push(detail_row("Language", language_detail(e.locale.as_deref())));
+    }
     if let Some(d) = &ready {
         rows.push(detail_row("Last update", ago_text(now, d.last_seen_unix)));
     }
@@ -3234,7 +3306,7 @@ fn paint_whitelist_status(st: &mut State, g: &mut Gfx, endpoint: &str, ir: R, pa
                         Some((Id::WhitelistRefresh, "Refresh")),
                     ),
                     Some(ApplicationStatus::Pending) => (
-                        "Application submitted and awaiting staff review.",
+                        "Application sent. Waiting for staff to review it.",
                         WARN,
                         Some(("Pending review", WARN, WARN.a(0.14))),
                         Some((
@@ -3254,7 +3326,7 @@ fn paint_whitelist_status(st: &mut State, g: &mut Gfx, endpoint: &str, ir: R, pa
                             if can_reapply {
                                 "Previous application was declined."
                             } else {
-                                "Previous application declined (cooldown active)."
+                                "Your last application was declined. You can apply again after the wait."
                             },
                             DANGER,
                             Some(("Declined", DANGER, DANGER.a(0.14))),
@@ -3607,12 +3679,10 @@ fn direct(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     let cr = R::new(x, y, w, 198.0);
     card(g, cr);
     // Subtle 2px logo-green accent seam along the top of the primary connect card.
-    g.gradient(
+    g.round(
         R::new(cr.x + 16.0, cr.y + 1.0, (cr.w - 32.0).max(0.0), 2.0),
         1.0,
-        (cr.x, cr.y),
-        (cr.right(), cr.y),
-        &[(0.0, GREEN), (0.65, GREEN_HI), (1.0, GREEN_DEEP)],
+        GREEN,
     );
     let pad = 24.0;
     let btn_w = 152.0;
@@ -4121,6 +4191,18 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     y = group(g, "Help", x, y, w);
     let rr = R::new(x, y, w, 84.0);
     row_card(g, rr);
+    row_text(
+        g,
+        rr,
+        "Send anonymous bug reports",
+        "Crashes and broken scripts, natives or in-game pages are sent without your name, IP or player ID.",
+        100.0,
+    );
+    let on = st.bug_consent == americasm_installer::bug_report::Consent::Yes;
+    toggle_for(st, g, R::new(rr.right() - 66.0, rr.y, 44.0, rr.h), Id::BugReportsToggle, on);
+    y += rr.h + 10.0;
+    let rr = R::new(x, y, w, 84.0);
+    row_card(g, rr);
     let bl = button_rtl(
         st,
         g,
@@ -4520,15 +4602,10 @@ mod server_page_layout_tests {
         );
 
         let r = resources_section(Some(&ready(vec![], false)), 130);
-        assert_eq!(
-            r.items,
-            [("chat".to_owned(), true), ("jobs".to_owned(), false)]
-        );
-        assert_eq!(
-            r.note.as_deref(),
-            Some("1 started, 1 stopped · synced just now")
-        );
-        assert_eq!(r.count.as_deref(), Some("2"));
+        // Only running resources are shown and counted.
+        assert_eq!(r.items, [("chat".to_owned(), true)]);
+        assert_eq!(r.note.as_deref(), Some("1 running · synced just now"));
+        assert_eq!(r.count.as_deref(), Some("1"));
         let loading = resources_section(Some(&ServerInfoState::Loading), 0);
         assert!(loading.items.is_empty() && loading.count.is_none());
         assert_eq!(

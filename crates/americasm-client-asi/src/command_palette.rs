@@ -245,7 +245,7 @@ pub fn suggest_for_chat_input(
         return Vec::new();
     }
 
-    catalog
+    let mut results: Vec<_> = catalog
         .search(trimmed, perms, prefs, PaletteFilterTab::All)
         .into_iter()
         .take(limit)
@@ -271,7 +271,25 @@ pub fn suggest_for_chat_input(
                 is_argument: false,
             }
         })
-        .collect()
+        .collect();
+    let query = normalize_command_name(trimmed);
+    for (key, help) in &catalog.chat_suggestions {
+        if !key.name.starts_with(&query) {
+            continue;
+        }
+        let command = format!("/{}", key.name);
+        if let Some(entry) = results.iter_mut().find(|s| s.insert_text.trim() == command) {
+            entry.detail.clone_from(help);
+        } else if results.len() < limit && !catalog.name_counts.contains_key(&key.name) {
+            results.push(ChatCommandSuggestion {
+                insert_text: command.clone(),
+                display: command,
+                detail: help.clone(),
+                is_argument: false,
+            });
+        }
+    }
+    results
 }
 
 /// Complete metadata for a command visible in the Universal Command Palette.
@@ -752,6 +770,7 @@ struct ResourceLifecycle {
 /// Multi-resource command catalog with monotonic generation tracking and duplicate command preservation.
 #[derive(Clone, Debug, Default)]
 pub struct CommandCatalog {
+    chat_suggestions: BTreeMap<CommandKey, String>,
     entries: BTreeMap<CommandKey, CommandEntry>,
     resource_lifecycles: BTreeMap<String, ResourceLifecycle>,
     name_counts: BTreeMap<String, usize>,
@@ -759,6 +778,16 @@ pub struct CommandCatalog {
 }
 
 impl CommandCatalog {
+    pub(crate) fn update_chat_suggestion(&mut self, key: CommandKey, help: Option<String>) {
+        if let Some(help) = help {
+            if self.chat_suggestions.len() < 256 || self.chat_suggestions.contains_key(&key) {
+                self.chat_suggestions.insert(key, help);
+            }
+        } else {
+            self.chat_suggestions.remove(&key);
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -877,6 +906,7 @@ impl CommandCatalog {
 
     /// Removes all server-scoped and non-builtin client-resource commands on server disconnect.
     pub fn clear_session_commands(&mut self) {
+        self.chat_suggestions.clear();
         let to_remove: Vec<CommandKey> = self
             .entries
             .iter()
@@ -1190,6 +1220,7 @@ impl CommandCatalog {
     }
 
     fn remove_resource_entries(&mut self, res_norm: &str) {
+        self.chat_suggestions.retain(|key, _| key.resource != res_norm);
         let keys: Vec<CommandKey> = self
             .entries
             .keys()

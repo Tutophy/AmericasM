@@ -985,6 +985,259 @@ fn v3_vehicle_extended_change_only_relay_and_scope_enter_catchup() {
 }
 
 #[test]
+fn v4_vehicle_deform_relays_from_owner_only_and_catches_up_on_scope_enter() {
+    use americasm_proto::facet::{FACET_VEH_DEFORM, FacetDelta, FacetTarget};
+    use americasm_proto::vehicle_deform::{assemble, encode_block};
+
+    let tmp = unique_temp_dir("v4_veh_deform");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        onesync_population_mode: OneSyncPopulationMode::Infinity,
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr();
+
+    let mut owner = connect_client(&mut server, addr, "DentOwner");
+    let mut near = connect_client(&mut server, addr, "DentNear");
+    let mut far = connect_client(&mut server, addr, "DentFar");
+    negotiate_v3(&mut server, &mut owner);
+    negotiate_v3(&mut server, &mut near);
+    negotiate_v3(&mut server, &mut far);
+    let owner_pid = owner.local_player_id().expect("owner pid");
+    let far_pid = far.local_player_id().expect("far pid");
+
+    for (c, x) in [(&mut owner, 0.0), (&mut near, 20.0), (&mut far, 900.0)] {
+        let _ = c.send_local_state(&PlayerState {
+            pos: [x, 0.0, 10.0],
+            seq: 1,
+            ..PlayerState::default()
+        });
+    }
+    let _ = owner.send_vehicle_state(&VehicleState {
+        net_id: NetEntityId::NONE,
+        owner: owner_pid,
+        model: americasm_server::rage9_archetype_hash("cheetah"),
+        pos: [5.0, 0.0, 10.0],
+        rot_quat: [0.0, 0.0, 0.0, 1.0],
+        ..VehicleState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut near, &mut far], 30, 5);
+    let veh_id = *near.vehicles().keys().next().expect("near must see vehicle");
+
+    let target = FacetTarget::Entity(veh_id);
+    let block = |payload: Vec<u8>| FacetDelta {
+        target,
+        facet: FACET_VEH_DEFORM,
+        sub: 0,
+        epoch: 0,
+        seq: 0,
+        payload,
+    };
+    let mut points = [[0i16; 3]; 64];
+    points[7] = [0, -120, 30];
+    owner
+        .send_facets(vec![block(encode_block(64, &points))])
+        .expect("send dent");
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut near, &mut far], 30, 5);
+    assert!(
+        near.facet_rev(target, FACET_VEH_DEFORM).is_some(),
+        "in-scope peer must receive the dent"
+    );
+    let near_state = assemble(near.facet_subs(target, FACET_VEH_DEFORM));
+    assert_eq!(near_state.point_count, 64);
+    assert_eq!(near_state.offsets.get(&7), Some(&[0, -120, 30]));
+    assert!(
+        far.facet_rev(target, FACET_VEH_DEFORM).is_none(),
+        "out-of-scope peer must not receive the dent"
+    );
+
+    // A bystander who neither drives nor owns the car must not be able to repair it.
+    let _ = near.send_facets(vec![block(Vec::new())]);
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut near, &mut far], 20, 5);
+
+    server.grant_anticheat_teleport_grace(far_pid, [25.0, 0.0, 10.0], Instant::now());
+    let _ = far.send_local_state(&PlayerState {
+        pos: [25.0, 0.0, 10.0],
+        seq: 2,
+        ..PlayerState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut near, &mut far], 35, 5);
+    assert!(
+        far.facet_rev(target, FACET_VEH_DEFORM).is_some(),
+        "peer entering scope must catch up on the dent"
+    );
+    let far_state = assemble(far.facet_subs(target, FACET_VEH_DEFORM));
+    assert_eq!(
+        far_state.offsets.get(&7),
+        Some(&[0, -120, 30]),
+        "a non-owner clear must be ignored"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v4_broken_props_reach_the_bucket_replay_late_and_reset_on_bucket_change() {
+    use americasm_proto::facet::{FACET_WORLD_PROP, FacetDelta, FacetTarget, encode_prop, prop_key};
+
+    let tmp = unique_temp_dir("v4_world_prop");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        onesync_population_mode: OneSyncPopulationMode::Infinity,
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr();
+
+    let mut breaker = connect_client(&mut server, addr, "PropBreaker");
+    let mut far = connect_client(&mut server, addr, "PropFar");
+    negotiate_v3(&mut server, &mut breaker);
+    negotiate_v3(&mut server, &mut far);
+    let far_pid = far.local_player_id().expect("far pid");
+    for (c, x) in [(&mut breaker, 0.0), (&mut far, 900.0)] {
+        let _ = c.send_local_state(&PlayerState {
+            pos: [x, 0.0, 10.0],
+            seq: 1,
+            ..PlayerState::default()
+        });
+    }
+    let _ = step_pair(&mut server, &mut [&mut breaker, &mut far], 20, 5);
+
+    let prop = |model: u32, pos: [f32; 3]| FacetDelta {
+        target: FacetTarget::World(prop_key(model, pos)),
+        facet: FACET_WORLD_PROP,
+        sub: 0,
+        epoch: 0,
+        seq: 0,
+        payload: encode_prop(model, pos),
+    };
+    let fence = prop(0x1234_5678, [12.0, 3.0, 10.0]);
+    // Too far from the reporter, and a key that does not match its payload: both refused.
+    let mut wrong_key = prop(0x1234_5678, [14.0, 3.0, 10.0]);
+    wrong_key.target = FacetTarget::World(99);
+    breaker
+        .send_facets(vec![fence.clone(), prop(0x9999, [600.0, 0.0, 10.0]), wrong_key])
+        .expect("send props");
+    let _ = step_pair(&mut server, &mut [&mut breaker, &mut far], 30, 5);
+    let seen = far.world_facets(FACET_WORLD_PROP);
+    assert_eq!(seen.len(), 1, "only the nearby, well-keyed break is relayed: {seen:?}");
+    assert_eq!(seen[0].1, fence.payload.as_slice());
+
+    // A late joiner gets the break that happened before it came.
+    let mut late = connect_client(&mut server, addr, "PropLate");
+    negotiate_v3(&mut server, &mut late);
+    let _ = late.send_local_state(&PlayerState {
+        pos: [400.0, 0.0, 10.0],
+        seq: 1,
+        ..PlayerState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut breaker, &mut far, &mut late], 40, 5);
+    assert_eq!(late.world_facets(FACET_WORLD_PROP).len(), 1, "late joiner catches up");
+
+    // Another bucket has its own world: the old breaks are reset.
+    assert!(server.set_player_routing_bucket(far_pid, 7));
+    let _ = step_pair(&mut server, &mut [&mut breaker, &mut far, &mut late], 40, 5);
+    assert!(
+        far.world_facets(FACET_WORLD_PROP).is_empty(),
+        "a bucket change forgets the old bucket's breaks"
+    );
+    assert_eq!(late.world_facets(FACET_WORLD_PROP).len(), 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v4_ped_anim_is_self_only_relays_in_scope_and_replays_on_scope_enter() {
+    use americasm_proto::facet::{FACET_PED_ANIM, FacetDelta, FacetTarget, PedAnim};
+
+    let tmp = unique_temp_dir("v4_ped_anim");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        onesync_population_mode: OneSyncPopulationMode::Infinity,
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr();
+
+    let mut actor = connect_client(&mut server, addr, "AnimActor");
+    let mut near = connect_client(&mut server, addr, "AnimNear");
+    let mut far = connect_client(&mut server, addr, "AnimFar");
+    negotiate_v3(&mut server, &mut actor);
+    negotiate_v3(&mut server, &mut near);
+    negotiate_v3(&mut server, &mut far);
+    let actor_pid = actor.local_player_id().expect("actor pid");
+    let far_pid = far.local_player_id().expect("far pid");
+    for (c, x) in [(&mut actor, 0.0), (&mut near, 20.0), (&mut far, 900.0)] {
+        let _ = c.send_local_state(&PlayerState {
+            pos: [x, 0.0, 10.0],
+            seq: 1,
+            ..PlayerState::default()
+        });
+    }
+    let _ = step_pair(&mut server, &mut [&mut actor, &mut near, &mut far], 30, 5);
+
+    let target = FacetTarget::Player(actor_pid);
+    let anim = |payload: Vec<u8>| FacetDelta {
+        target,
+        facet: FACET_PED_ANIM,
+        sub: 0,
+        epoch: 0,
+        seq: 0,
+        payload,
+    };
+    let smoking = PedAnim {
+        dict: "amb@world_human_smoking@male@idle_a".into(),
+        clip: "idle_c".into(),
+        flags: 49,
+        duration_ms: -1,
+        blend_in: 8.0,
+    };
+    actor
+        .send_facets(vec![anim(smoking.encode())])
+        .expect("send anim");
+    let _ = step_pair(&mut server, &mut [&mut actor, &mut near, &mut far], 30, 5);
+    let got = near.facet_subs(target, FACET_PED_ANIM);
+    assert_eq!(got.len(), 1, "in-scope peer gets the animation");
+    assert_eq!(PedAnim::decode(got[0].1), Some(smoking.clone()));
+    assert!(far.facet_rev(target, FACET_PED_ANIM).is_none(), "out of scope");
+
+    // Nobody can set or stop another player's animation.
+    let _ = near.send_facets(vec![anim(Vec::new())]);
+    let _ = step_pair(&mut server, &mut [&mut actor, &mut near, &mut far], 20, 5);
+
+    server.grant_anticheat_teleport_grace(far_pid, [25.0, 0.0, 10.0], Instant::now());
+    let _ = far.send_local_state(&PlayerState {
+        pos: [25.0, 0.0, 10.0],
+        seq: 2,
+        ..PlayerState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut actor, &mut near, &mut far], 35, 5);
+    let late = far.facet_subs(target, FACET_PED_ANIM);
+    assert_eq!(late.len(), 1, "a viewer coming into scope catches up");
+    assert_eq!(PedAnim::decode(late[0].1), Some(smoking));
+
+    actor.send_facets(vec![anim(Vec::new())]).expect("stop");
+    let _ = step_pair(&mut server, &mut [&mut actor, &mut near, &mut far], 30, 5);
+    assert!(near.facet_subs(target, FACET_PED_ANIM).is_empty(), "stop reaches viewers");
+    assert!(far.facet_subs(target, FACET_PED_ANIM).is_empty());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn v3_slim_seated_snapshot_hydrates_and_preserves_2_0_crossplay() {
     let tmp = unique_temp_dir("v3_slim_seated");
     let cfg = ServerConfig {

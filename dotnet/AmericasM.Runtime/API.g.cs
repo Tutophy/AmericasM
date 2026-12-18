@@ -82,6 +82,9 @@ public static class ServerNatives
     /// <summary>Returns the name of the resource that called the currently running export, or nil when no other resource invoked it (engine/host calls, events, ticks).</summary>
     public static string? GetInvokingResource() => Natives.Call<string>("GetInvokingResource");
 
+    /// <summary>The network ids of every car the script side knows about: on a client the cars in its snapshot, on the server every world car.</summary>
+    public static object? GetKnownVehicles() => Natives.Call<object>("GetKnownVehicles");
+
     /// <summary>Returns how many identifiers `GetPlayerIdentifiers` lists for a connected player (0 when unknown).</summary>
     /// <param name="playerId">Connected player ID (`1..=65535`); a numeric string is accepted.</param>
     public static long GetNumPlayerIdentifiers(long playerId) => Natives.Call<long>("GetNumPlayerIdentifiers", playerId)!;
@@ -120,6 +123,14 @@ public static class ServerNatives
     /// <param name="playerId">Target PlayerId.</param>
     public static long GetPlayerRoutingBucket(long playerId) => Natives.Call<long>("GetPlayerRoutingBucket", playerId)!;
 
+    /// <summary>The seatbelt flag set with SetPlayerSeatbelt; false when never set.</summary>
+    /// <param name="playerId">The player; the local player when left out.</param>
+    public static bool GetPlayerSeatbelt(long? playerId = null) => Natives.Call<bool>("GetPlayerSeatbelt", playerId)!;
+
+    /// <summary>The car a player sits in and the seat: (netId, seat), or (0, -1) when the player is on foot. Seat 0 is the driver.</summary>
+    /// <param name="playerId">The player; the local player when left out.</param>
+    public static List<object?> GetPlayerVehicle(long? playerId = null) => Natives.Invoke("GetPlayerVehicle", playerId);
+
     /// <summary>Returns the connected player IDs as an ascending array of strings (use tonumber on each).</summary>
     public static object? GetPlayers() => Natives.Call<object>("GetPlayers");
 
@@ -153,6 +164,10 @@ public static class ServerNatives
     /// <summary>Reads one of the server's [story] switches by name, or nil for an unknown name.</summary>
     /// <param name="name">Switch name, for example 'disable_native_weapon_wheel'.</param>
     public static bool? GetStorySwitch(string name) => Natives.Call<bool?>("GetStorySwitch", name);
+
+    /// <summary>A car's tracked state by network id, or nil for an unknown car. Fields: model, x, y, z, heading, speed, occupants (seat to player id). From the flags the driver's client sends: lights (0 off or game-controlled normal, 1 low beam, 2 high beam: the game's real light state cannot be read, so the H key and script light calls are what is tracked), indicators ({left, right}, set by script calls and the three indicator keys) and engine_on (true unless a script called SetVehicleEngineOn(false)). A car known only from a player's report has no lights, indicators or engine_on (nil). gear (0 is reverse, 1 first, same as GetVehicleGear) is set on a client only, and only while the game has the car's gearbox awake. No rpm, no exact light state and no true neutral yet.</summary>
+    /// <param name="netId">The car's network id.</param>
+    public static object? GetVehicleState(long netId) => Natives.Call<object>("GetVehicleState", netId);
 
     /// <summary>The server's world clock: hour, minute, second, and whether it is frozen. On a client, nothing while the server does not control the clock.</summary>
     public static List<object?> GetWorldTime() => Natives.Invoke("GetWorldTime");

@@ -2,6 +2,18 @@
 
 Start in the server's working directory. Keep both HTTP listeners on loopback. The standalone panel handles staff accounts. Its upstream server token grants full control and belongs only to the operator.
 
+## Linux and macOS quick start
+
+The panel refuses to start without an admin API token. Create a private token file and pass it with `--api-token-file` (the server uses the same file through `--admin-api-token-file`):
+
+```sh
+openssl rand -hex 32 > admin_token.txt
+chmod 600 admin_token.txt
+./americasm-webpanel --api-token-file admin_token.txt
+```
+
+The panel connects to `http://127.0.0.1:30123` by default; pass `--api-url` if the server's admin API listens elsewhere. Instead of a file you can set `CTA_ADMIN_API_TOKEN` (or `AMERICASM_ADMIN_API_TOKEN`) in the environment.
+
 ## Start a supervised server
 
 These PowerShell commands assume both executables are in the current folder and that the operator has already created two distinct private files containing random tokens. The API token file must match on both commands. Change the paths to match the installation.

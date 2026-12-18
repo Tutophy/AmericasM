@@ -147,8 +147,9 @@ declare const IsPedFatallyInjured: typeof IsPedDeadOrDying;
 declare function IsPedOnFoot(this: void, ped: number): boolean;
 
 /**
- * Plays an animation on the local player's ped. Other players see it too. Of the arguments after
- * `clip`, only `flag` has an effect.
+ * Plays one clip on the local player. The ped.anim facet shares it with nearby players.
+ * Supports blend-in speed, duration in milliseconds (-1 until stopped), and the engine's
+ * loop, blend-out and upper-body flags. Dictionary and clip names take 1–63 visible ASCII bytes.
  */
 declare function TaskPlayAnim(
   this: void,

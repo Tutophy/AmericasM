@@ -22,6 +22,10 @@ pub const ACTION_SCOREBOARD: &str = "scoreboard";
 pub const ACTION_CHAT: &str = "chat";
 pub const ACTION_PHOTO_MODE: &str = "photo_mode";
 pub const ACTION_DROP_WEAPON: &str = "drop";
+/// Turn indicator keys of the car the player drives (see [`crate::vehicle_lights`]).
+pub const ACTION_INDICATOR_LEFT: &str = "indicator_left";
+pub const ACTION_INDICATOR_RIGHT: &str = "indicator_right";
+pub const ACTION_HAZARD_LIGHTS: &str = "hazard_lights";
 
 /// Single registered key mapping entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,6 +77,9 @@ impl KeybindRegistry {
                 "Drop Held Weapon",
                 crate::weapon_drops::DEFAULT_DROP_WEAPON_KEY,
             ),
+            (ACTION_INDICATOR_LEFT, "Left Turn Indicator", "NUM4"),
+            (ACTION_INDICATOR_RIGHT, "Right Turn Indicator", "NUM6"),
+            (ACTION_HAZARD_LIGHTS, "Hazard Lights", "NUM5"),
             (
                 crate::command_palette::ACTION_COMMAND_PALETTE,
                 "Open Command Palette",
@@ -628,6 +635,15 @@ fn extract_json_field(obj_text: &str, field: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn indicator_keys_are_registered_without_collisions() {
+        let reg = KeybindRegistry::new();
+        for a in [ACTION_INDICATOR_LEFT, ACTION_INDICATOR_RIGHT, ACTION_HAZARD_LIGHTS] {
+            assert!(reg.vk_for_action(a).is_some(), "{a} has a key");
+            assert!(reg.other_action_on_same_key(a).is_none(), "{a} shares its key");
+        }
+    }
+
     use super::*;
 
     #[test]

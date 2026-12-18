@@ -13,16 +13,16 @@ use std::time::{Duration, Instant};
 
 use americasm_proto::{BotMode, ServerProfile};
 use americasm_resources::ResourceCatalog;
+use americasm_server::config::write_config_atomically;
+use americasm_server::server_cfg::{
+    is_cfg_path, patch_server_cfg_keys, render_server_cfg, setup_wizard_updates,
+};
 use americasm_server::{
     DEFAULT_ADMIN_TOKEN_FILE, LogRingLayer, OneSyncPopulationMode, Server, ServerCommand,
     ServerConfig, ServerVisibility, SetupWizardConfig, StorageDsn, WorldPreset,
     derive_asset_http_bind, ensure_admin_token_file, format_port_forwarding_hint,
     format_startup_summary_card_with_asset_port, global_log_buffer, parse_bind_port,
     render_server_toml, resolve_default_db_path,
-};
-use americasm_server::config::write_config_atomically;
-use americasm_server::server_cfg::{
-    is_cfg_path, patch_server_cfg_keys, render_server_cfg, setup_wizard_updates,
 };
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -46,7 +46,12 @@ struct Cli {
     #[arg(long, hide = true, requires = "supervise")]
     worker_crash_count: Option<u32>,
 
-    #[arg(long, hide = true, requires = "worker_crash_count", default_value_t = 0)]
+    #[arg(
+        long,
+        hide = true,
+        requires = "worker_crash_count",
+        default_value_t = 0
+    )]
     worker_last_crash: u64,
 
     /// Config file: `server.cfg` (one command per line) or `server.toml`. Without it the server
@@ -211,7 +216,10 @@ fn run_server() -> std::result::Result<(), String> {
             .as_deref()
             .unwrap_or_else(|| Path::new("resources"));
         let written = if is_cfg_file {
-            americasm_server::server_cfg::write_first_run_server_cfg(&config_path, Some(res_dir_hint))
+            americasm_server::server_cfg::write_first_run_server_cfg(
+                &config_path,
+                Some(res_dir_hint),
+            )
         } else {
             americasm_server::config::write_first_run_server_toml(&config_path, Some(res_dir_hint))
         };
@@ -416,11 +424,27 @@ fn run_server() -> std::result::Result<(), String> {
         ));
     }
 
+    if !cfg.privacy
+        && matches!(
+            cfg.visibility,
+            ServerVisibility::Public | ServerVisibility::PublicWhitelisted
+        )
+    {
+        tracing::warn!("server IP is public in the server list; set sv_privacy = true to hide it");
+    }
     validate_startup_resources(&cfg, &config_label, is_cfg_file)?;
 
     let bind_snapshot = StartupBindSnapshot::from_config(&cfg);
     let mut server = Server::bind(cfg)
         .map_err(|err| format_bind_startup_error(&err, &bind_snapshot, &config_label))?;
+
+    let server_version = env!("CARGO_PKG_VERSION");
+    if americasm_proto::compat::is_prerelease_version(server_version) {
+        tracing::warn!(
+            version = server_version,
+            "This server is running a prerelease build; it may be unstable and is not intended for production."
+        );
+    }
     server.attach_log_buffer(global_log_buffer());
     let supervised = cli.worker_crash_count.is_some();
     if let Some(count) = cli.worker_crash_count {
@@ -593,10 +617,7 @@ impl StartupBindSnapshot {
                 .is_some_and(|t| !t.trim().is_empty()),
             web_panel_bind: cfg.web_panel_bind.clone(),
             rcon_bind: cfg.rcon_bind.clone(),
-            has_rcon_password: cfg
-                .rcon_password
-                .as_deref()
-                .is_some_and(|p| !p.is_empty()),
+            has_rcon_password: cfg.rcon_password.as_deref().is_some_and(|p| !p.is_empty()),
             database_url: cfg.database_url.clone(),
             db_path: cfg.db_path.clone(),
         }
@@ -632,7 +653,9 @@ fn validate_startup_resources(
     };
     for res_name in &cfg.ensured_resources {
         // `ensure [folder]` starts whatever is in the folder; it is resolved when the server starts.
-        if cfg.disabled_resources.contains(res_name) || americasm_resources::is_category_dir_name(res_name) {
+        if cfg.disabled_resources.contains(res_name)
+            || americasm_resources::is_category_dir_name(res_name)
+        {
             continue;
         }
         if catalog.discovered().contains_key(res_name) {
@@ -662,7 +685,9 @@ fn validate_startup_resources(
     Ok(())
 }
 
-fn detect_busy_socket(snap: &StartupBindSnapshot) -> (&'static str, String, u16, &'static str, &'static str) {
+fn detect_busy_socket(
+    snap: &StartupBindSnapshot,
+) -> (&'static str, String, u16, &'static str, &'static str) {
     if UdpSocket::bind(&snap.bind)
         .err()
         .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
@@ -725,13 +750,7 @@ fn detect_busy_socket(snap: &StartupBindSnapshot) -> (&'static str, String, u16,
             .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
     {
         let port = parse_bind_port(&snap.rcon_bind, 30121);
-        return (
-            "TCP",
-            snap.rcon_bind.clone(),
-            port,
-            "rcon_bind",
-            "[admin]",
-        );
+        return ("TCP", snap.rcon_bind.clone(), port, "rcon_bind", "[admin]");
     }
     let port = parse_bind_port(&snap.bind, americasm_proto::DEFAULT_PORT);
     ("UDP", snap.bind.clone(), port, "bind", "[server]")
@@ -943,7 +962,12 @@ fn run_init_setup(cli: &Cli, config_path: &Path) -> Result<()> {
         let mut file = americasm_server::config::private_file_options()
             .create_new(true)
             .open(config_path)
-            .with_context(|| format!("--preset needs a new config path: {}", config_path.display()))?;
+            .with_context(|| {
+                format!(
+                    "--preset needs a new config path: {}",
+                    config_path.display()
+                )
+            })?;
         file.write_all(text.as_bytes())
             .with_context(|| format!("failed to write {}", config_path.display()))?;
     } else {

@@ -19,7 +19,7 @@ Keep one change per pull request, and say how you tested it.
 
 ## Build and test
 
-You need Windows, Rust 1.88 or newer, and the .NET 8 SDK for the C# tests. The server, protocol and script crates also build on Linux and macOS.
+You need Windows, Rust 1.89 or newer, and the .NET 8 SDK for the C# tests. The server, protocol and script crates also build on Linux and macOS.
 
 ```powershell
 cargo fmt --all

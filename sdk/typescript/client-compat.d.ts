@@ -150,8 +150,9 @@ declare const IsPedFatallyInjured: typeof IsPedDeadOrDying;
 declare function IsPedOnFoot(this: void, ped: number): boolean;
 
 /**
- * Plays an animation on the local player's ped. Other players see it too. Of the arguments after
- * `clip`, only `flag` has an effect.
+ * Plays one clip on the local player. The ped.anim facet shares it with nearby players.
+ * Supports blend-in speed, duration in milliseconds (-1 until stopped), and the engine's
+ * loop, blend-out and upper-body flags. Dictionary and clip names take 1–63 visible ASCII bytes.
  */
 declare function TaskPlayAnim(
   this: void,
@@ -765,6 +766,8 @@ declare function AddToClockTime(this: void, p0: number, p1: number, p2: number):
 declare function AddVegModifierSphere(this: void, x0: number, y0: number, z0: number, p1: number, p2: number, p3: number, entity4: AmericasmEntity): number;
 /** Native 0xE17466CC42CCDBD7. */
 declare function AddVegModifierZone(this: void, p0: number, p1: number, p2: number, entity3: AmericasmEntity): number;
+/** Native 0xF8D9720AB9633C40. */
+declare function AddVehicleCustomItem(this: void, entity0: AmericasmEntity, p1: number): void;
 /** Native 0x8077C1877E7F2923. */
 declare function AddVolumeKey(this: void, p0: number, p1: number): void;
 /** Native 0x1772F4E2FE7B8AF5. */
@@ -1721,8 +1724,6 @@ declare function GetPedLastDroppedHat(this: void, entity0: AmericasmEntity): Ame
 declare function GetPedLeftHandEntity(this: void, entity0: AmericasmEntity): AmericasmEntityHandle;
 /** Native 0x17CDB10CB8FF5BE9. */
 declare function GetPedMaxHealth(this: void, entity0: AmericasmEntity): number;
-/** Native 0x49EC11AA34BD501D. */
-declare function GetPedMaxStamina(this: void, entity0: AmericasmEntity): number;
 /** Native 0xCC48EC61C1505E3A. */
 declare function GetPedModelNameInPopulationSet(this: void, hash0: number | string, p1: number): number;
 /** Native 0x45784518C096EBA4. */
@@ -1741,8 +1742,6 @@ declare function GetPedRightHandEntity(this: void, entity0: AmericasmEntity): Am
 declare function GetPedSeeingRange(this: void, entity0: AmericasmEntity): number;
 /** Native 0x147B8D736C3749B2. */
 declare function GetPedSourceOfDeath(this: void, entity0: AmericasmEntity): AmericasmEntityHandle;
-/** Native 0x76C5574A88A5E358. */
-declare function GetPedStamina(this: void, entity0: AmericasmEntity): number;
 /** Native 0xCEE51675E1677E84. */
 declare function GetPedTimeOfDeath(this: void, entity0: AmericasmEntity): number;
 /** Native 0x6FC6758E4241EB7C. */
@@ -1853,8 +1852,6 @@ declare function GetStatusOfSavegameOperation(this: void, p0: number): number;
 declare function GetStatusOfSortedListOperation(this: void): number;
 /** Native 0xC334E8DAB5C258B3. */
 declare function GetStatusOfTakeHighQualityPhoto(this: void): number;
-/** Native 0x4B3E1B3FD14BEF8D. */
-declare function GetStreetNameAtCoord(this: void, x0: number, y0: number, z0: number): LuaMultiReturn<[number, number]>;
 /** Native 0xE81CA5834180DDAB. */
 declare function GetSystemTime(this: void): number;
 /** Native 0x51C501E3C0CE8D01. */
@@ -2977,6 +2974,8 @@ declare function RemoveVehicleAsset(this: void, p0: number): void;
 declare function RemoveVehicleCombatAvoidanceArea(this: void, p0: number): void;
 /** Native 0x80843699C4B400F2. */
 declare function RemoveVehicleCrewEmblem(this: void, entity0: AmericasmEntity, p1: number): void;
+/** Native 0xBAF45734DD937C4E. */
+declare function RemoveVehicleCustomItem(this: void, entity0: AmericasmEntity, p1: number): void;
 /** Native 0xEA0D220E8BA0EA5D. */
 declare function RemoveVehicleWindow(this: void, entity0: AmericasmEntity, p1: number): void;
 /** Native 0x375442F85CEAD890. */

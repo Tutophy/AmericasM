@@ -18,7 +18,7 @@ AmericasM implements the public FiveM resource API independently. Some functions
 | Events | Works | `RegisterNetEvent`, `AddEventHandler`, `TriggerEvent`, `TriggerServerEvent`, `TriggerClientEvent` (`-1` broadcasts), `CancelEvent`, `WasEventCanceled`. Latent variants send at once. |
 | Callbacks | Works | `lib.callback` (ox_lib style) via `americasm-lib`, or native `RegisterServerCallback` / `TriggerServerCallback`. |
 | State bags | Works | `GlobalState`, `Player(src).state`, `Entity(netId).state`, `LocalPlayer.state`, `AddStateBagChangeHandler`. |
-| Routing buckets | Works | `SetPlayerRoutingBucket`, `GetPlayerRoutingBucket`, `SetEntityRoutingBucket`, `SetRoutingBucketPopulationEnabled`, `SetRoutingBucketEntityLockdownMode`. |
+| Routing buckets | Partial | `SetPlayerRoutingBucket`, `GetPlayerRoutingBucket` and `SetEntityRoutingBucket` work. `SetRoutingBucketPopulationEnabled` and `SetRoutingBucketEntityLockdownMode` are stubs and have no effect. Set population server-wide in `server.toml` under `[world]`. |
 | ACE permissions | Works | `add_ace`, `add_principal`, `remove_ace`, `remove_principal` in `server.cfg`; `IsPlayerAceAllowed`, `IsPrincipalAceAllowed`; `restricted` commands. |
 | Convars and `server.cfg` | Works | `set` / `sets` / `setr`, `exec` (nested, relative to the cfg), `ensure` / `start` / `restart` / `stop`, `sv_hostname`, `sv_maxclients`, `sets tags`, `sets locale`, colour codes stripped. |
 | Admin panel (txAdmin-like) | Works | Built-in web panel: players, kick, ban / unban, whitelist, announcements, live console, logs, resource start / stop / restart, resource monitor, presets, loading screen editor. |

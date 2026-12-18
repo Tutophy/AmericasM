@@ -15,6 +15,7 @@ use thiserror::Error;
 
 use crate::codec::{
     CodecError, DecodedPacket, SkippedPacket, decode_packet_compat, encode_packet_into,
+    encode_reliable_msg_into, undecodable_reliable_header,
 };
 use crate::compat::{BuildInfo, CompatReport, EVENT_COMPAT_BUILD};
 use crate::crypto::{
@@ -38,9 +39,10 @@ use crate::sync::{
     VehicleState, VoiceFrame, WeaponFireEvent, WorldEnvState,
 };
 use crate::types::{
-    DEFAULT_PORT, EVENT_VEHICLE_REMOVED, EventTarget, ForceTeleport, MAX_PACKET_SIZE, NetEntityId,
-    PROTOCOL_VERSION, Packet, PacketPayload, PeerInfo, PlayerId, PlayerState, ReliableLane,
-    ReliableMsg, ServerInfo, ServerProfile, UnreliableMsg, decode_vehicle_removed,
+    DEFAULT_PORT, EVENT_VEHICLE_REMOVED, EventTarget, ForceTeleport, MAX_EVENT_PAYLOAD_LEN,
+    MAX_PACKET_SIZE, NetEntityId, PROTOCOL_VERSION, Packet, PacketHeader, PacketPayload, PeerInfo,
+    PlayerId, PlayerState, ReliableLane, ReliableMsg, ServerInfo, ServerProfile, UnreliableMsg,
+    decode_vehicle_removed,
 };
 
 /// Normalizes a user-supplied server endpoint string into a `host:port` form ready for
@@ -110,6 +112,11 @@ fn strip_scheme_ascii_ci<'a>(s: &'a str, scheme: &str) -> Option<&'a str> {
 
 /// Default handshake timeout before giving up on `Connecting`.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest total wait for `Welcome` while the server holds the join in a `playerConnecting`
+/// deferral (a queue, a slow check in a script) and keeps the encrypted session alive. Just
+/// above the largest `connecting_timeout_ms` a server can set (300 s).
+const MAX_DEFERRED_CONNECT_WAIT: Duration = Duration::from_secs(330);
 
 /// Default server inactivity timeout before declaring connection lost.
 /// Generous 15 s window prevents false disconnects during game pauses, loading
@@ -207,6 +214,13 @@ impl VehicleMotion {
 
 const MAX_EARLIER_POSES: usize = TICK_TIME_RING - 1;
 const HISTORY_MS: u64 = 500;
+
+/// One facet of one target: its revision and every part as `(sequence, payload)`.
+#[derive(Clone, Debug, Default)]
+struct FacetSlot {
+    rev: u32,
+    subs: BTreeMap<u16, (u32, Vec<u8>)>,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct VehicleReceipt {
@@ -563,6 +577,12 @@ pub struct ClientTransport {
     entity_owner_epochs: BTreeMap<NetEntityId, u32>,
     /// Change-only extended vehicle states tracked for `V3_VEHICLE_EXTENDED` peers.
     vehicle_extended: BTreeMap<NetEntityId, crate::vehicle_ext::VehicleExtendedState>,
+    /// Synced facet values per target and facet (`V4_FACETS`).
+    facets: BTreeMap<(crate::facet::FacetTarget, crate::facet::FacetId), FacetSlot>,
+    /// Grows on every facet change, so a revision is never reused after a target goes away.
+    facet_rev: u32,
+    /// Sequence stamped on facet changes this game sends.
+    facet_send_seq: u32,
     /// Replicated shared on-foot NPC states received via `CompactNpcSnapshot` (`V3_SHARED_NPCS`).
     shared_npcs: BTreeMap<NetEntityId, crate::shared_npc::SharedNpcState>,
     /// Last accepted server broadcast tick per shared NPC (ignores out-of-order older packets).
@@ -716,6 +736,9 @@ impl ClientTransport {
             negotiated_lmp3_caps: crate::lmp3::Lmp3Capabilities::NONE,
             entity_owner_epochs: BTreeMap::new(),
             vehicle_extended: BTreeMap::new(),
+            facets: BTreeMap::new(),
+            facet_rev: 0,
+            facet_send_seq: 0,
             shared_npcs: BTreeMap::new(),
             shared_npc_last_tick: BTreeMap::new(),
             pending_npc_assignments: Vec::new(),
@@ -1078,6 +1101,8 @@ impl ClientTransport {
         self.negotiated_lmp3_caps = crate::lmp3::Lmp3Capabilities::NONE;
         self.entity_owner_epochs.clear();
         self.vehicle_extended.clear();
+        self.facets.clear();
+        self.facet_rev = self.facet_rev.wrapping_add(1);
         self.shared_npcs.clear();
         self.shared_npc_last_tick.clear();
         self.pending_npc_assignments.clear();
@@ -1373,6 +1398,11 @@ impl ClientTransport {
         &self.vehicles
     }
 
+    /// A newer snapshot can restore an ID before its removal record expires.
+    pub fn vehicle_removed(&self, id: NetEntityId) -> bool {
+        self.removed_vehicles.contains_key(&id) && !self.vehicles.contains_key(&id)
+    }
+
     /// Copy the current car poses for the world step. The transport keeps the
     /// original snapshots for motion history and future packet comparisons.
     pub fn copy_world_vehicles(&self, out: &mut Vec<(NetEntityId, VehicleState)>) {
@@ -1516,9 +1546,7 @@ impl ClientTransport {
             revision: 0,
             replicated,
         };
-        let pkt = self
-            .reliable
-            .queue_reliable(ReliableMsg::StateBagDelta(delta), Instant::now());
+        let pkt = self.queue_reliable_checked(ReliableMsg::StateBagDelta(delta))?;
         self.send_packet(&pkt)
     }
 
@@ -1726,14 +1754,11 @@ impl ClientTransport {
         let Some(local_id) = self.local_player_id else {
             return Err(TransportError::NotConnected);
         };
-        let pkt = self.reliable.queue_reliable(
-            ReliableMsg::Chat {
-                sender_id: local_id,
-                sender_name: self.nickname.clone(),
-                message: message.to_owned(),
-            },
-            Instant::now(),
-        );
+        let pkt = self.queue_reliable_checked(ReliableMsg::Chat {
+            sender_id: local_id,
+            sender_name: self.nickname.clone(),
+            message: message.to_owned(),
+        })?;
         self.send_packet(&pkt)
     }
 
@@ -1778,6 +1803,143 @@ impl ClientTransport {
         }
         let payload = delta.encode();
         self.send_net_event(crate::vehicle_ext::EVENT_LMP3_VEHICLE_EXT, &payload)
+    }
+
+    /// The revision of one facet of `target`; it changes whenever any part of it changes
+    /// (`V4_FACETS`).
+    pub fn facet_rev(
+        &self,
+        target: crate::facet::FacetTarget,
+        facet: crate::facet::FacetId,
+    ) -> Option<u32> {
+        self.facets.get(&(target, facet)).map(|slot| slot.rev)
+    }
+
+    /// The non-empty parts of one facet of `target`, as `(sub, payload)` (`V4_FACETS`).
+    pub fn facet_subs(
+        &self,
+        target: crate::facet::FacetTarget,
+        facet: crate::facet::FacetId,
+    ) -> Vec<(u16, &[u8])> {
+        self.facets
+            .get(&(target, facet))
+            .map(|slot| {
+                slot.subs
+                    .iter()
+                    .filter(|(_, (_, bytes))| !bytes.is_empty())
+                    .map(|(sub, (_, bytes))| (*sub, bytes.as_slice()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Grows on every facet change here, including resets (`V4_FACETS`).
+    pub fn facets_rev(&self) -> u32 {
+        self.facet_rev
+    }
+
+    /// Every `World` value of `facet` as `(key, payload)` (`V4_FACETS`).
+    pub fn world_facets(&self, facet: crate::facet::FacetId) -> Vec<(u64, &[u8])> {
+        self.facets
+            .iter()
+            .filter_map(|((target, f), slot)| match target {
+                crate::facet::FacetTarget::World(key) if *f == facet => {
+                    slot.subs.get(&0).map(|(_, bytes)| (*key, bytes.as_slice()))
+                }
+                _ => None,
+            })
+            .filter(|(_, bytes)| !bytes.is_empty())
+            .collect()
+    }
+
+    /// Sends facet changes this game owns (`V4_FACETS`) and keeps them as the known values, so
+    /// the target is not set back to older values once someone else owns it. Epoch and sequence
+    /// are filled in here.
+    pub fn send_facets(
+        &mut self,
+        mut deltas: Vec<crate::facet::FacetDelta>,
+    ) -> Result<(), TransportError> {
+        if deltas.is_empty()
+            || !self
+                .negotiated_lmp3_caps
+                .contains(crate::lmp3::Lmp3Capabilities::V4_FACETS)
+        {
+            return Ok(());
+        }
+        for d in &mut deltas {
+            self.facet_send_seq = self.facet_send_seq.wrapping_add(1);
+            d.seq = self.facet_send_seq;
+            d.epoch = match d.target {
+                crate::facet::FacetTarget::Entity(net_id) => {
+                    self.entity_owner_epoch(net_id).unwrap_or(0)
+                }
+                _ => 0,
+            };
+            // Keep the last server sequence: a later relay from the server must still win.
+            let seq = self
+                .facets
+                .get(&(d.target, d.facet))
+                .and_then(|slot| slot.subs.get(&d.sub))
+                .map_or(0, |(seq, _)| *seq);
+            self.store_facet(d.target, d.facet, d.sub, seq, d.payload.clone());
+        }
+        for batch in crate::facet::batches(deltas) {
+            let pkt = self
+                .reliable
+                .queue_reliable(ReliableMsg::Facets(batch), Instant::now());
+            self.send_packet(&pkt)?;
+        }
+        Ok(())
+    }
+
+    fn store_facet(
+        &mut self,
+        target: crate::facet::FacetTarget,
+        facet: crate::facet::FacetId,
+        sub: u16,
+        seq: u32,
+        payload: Vec<u8>,
+    ) {
+        let slot = self.facets.entry((target, facet)).or_default();
+        let changed = slot.subs.get(&sub).is_none_or(|(_, old)| *old != payload);
+        slot.subs.insert(sub, (seq, payload));
+        if changed {
+            self.facet_rev = self.facet_rev.wrapping_add(1);
+            slot.rev = self.facet_rev;
+        }
+    }
+
+    fn receive_facets(&mut self, deltas: Vec<crate::facet::FacetDelta>) {
+        for d in deltas {
+            if !crate::facet::spec(d.facet).is_some_and(|spec| spec.accepts(&d)) {
+                continue;
+            }
+            if d.target == crate::facet::FacetTarget::World(0) {
+                // The server's reset: our world values of this facet belonged to the old bucket.
+                if d.payload.is_empty() {
+                    self.facets.retain(|(target, f), _| {
+                        *f != d.facet || !matches!(target, crate::facet::FacetTarget::World(_))
+                    });
+                    self.facet_rev = self.facet_rev.wrapping_add(1);
+                }
+                continue;
+            }
+            let stale = self
+                .facets
+                .get(&(d.target, d.facet))
+                .and_then(|slot| slot.subs.get(&d.sub))
+                .is_some_and(|(seq, _)| d.seq <= *seq);
+            if !stale {
+                self.store_facet(d.target, d.facet, d.sub, d.seq, d.payload);
+            }
+        }
+    }
+
+    fn drop_entity_facets(
+        facets: &mut BTreeMap<(crate::facet::FacetTarget, crate::facet::FacetId), FacetSlot>,
+        net_id: NetEntityId,
+    ) {
+        facets.retain(|(target, _), _| *target != crate::facet::FacetTarget::Entity(net_id));
     }
 
     /// Returns the most recent graceful [`crate::lmp3::ServerRestarting`] notice (with signed
@@ -1952,9 +2114,24 @@ impl ClientTransport {
         name: &str,
         payload: &[u8],
     ) -> Result<bool, TransportError> {
-        if self.local_player_id.is_none() {
+        let Some(local_id) = self.local_player_id else {
             return Err(TransportError::NotConnected);
+        };
+        // Refuse an event that cannot encode here, where the script author sees the error,
+        // not later when the paced backlog reaches it. Checked without copying a huge payload.
+        if payload.len() > MAX_EVENT_PAYLOAD_LEN {
+            return Err(CodecError::LengthLimitExceeded {
+                len: payload.len(),
+                limit: MAX_EVENT_PAYLOAD_LEN,
+            }
+            .into());
         }
+        self.reliable_encodes(&ReliableMsg::NetEvent {
+            target: EventTarget::Server,
+            sender_id: local_id,
+            name: name.to_owned(),
+            payload: payload.to_vec(),
+        })?;
         let size = name.len() + payload.len();
         if self.script_backlog_bytes + size > MAX_SCRIPT_BACKLOG_BYTES {
             self.script_events_dropped += 1;
@@ -2026,16 +2203,35 @@ impl ClientTransport {
         let Some(local_id) = self.local_player_id else {
             return Err(TransportError::NotConnected);
         };
-        let pkt = self.reliable.queue_reliable(
-            ReliableMsg::NetEvent {
-                target,
-                sender_id: local_id,
-                name: name.to_owned(),
-                payload: payload.to_vec(),
-            },
-            Instant::now(),
-        );
+        let pkt = self.queue_reliable_checked(ReliableMsg::NetEvent {
+            target,
+            sender_id: local_id,
+            name: name.to_owned(),
+            payload: payload.to_vec(),
+        })?;
         self.send_packet(&pkt)
+    }
+
+    /// Queues `msg` on its reliable lane, but only when it encodes. A message the wire format
+    /// cannot carry (an event over [`MAX_EVENT_PAYLOAD_LEN`] bytes, a string over its limit)
+    /// would take a sequence number, never leave, and block every later message on its lane
+    /// until the server dropped the player for lost packets. It is refused with the codec
+    /// error instead and the lane is untouched.
+    fn queue_reliable_checked(&mut self, msg: ReliableMsg) -> Result<Packet, TransportError> {
+        self.reliable_encodes(&msg)?;
+        Ok(self.reliable.queue_reliable(msg, Instant::now()))
+    }
+
+    /// Whether `msg` fits the wire format, without spending a sequence number on it.
+    fn reliable_encodes(&mut self, msg: &ReliableMsg) -> Result<(), CodecError> {
+        let placeholder = PacketHeader {
+            version: PROTOCOL_VERSION,
+            flags: crate::types::header_flags::RELIABLE,
+            seq: 0,
+            ack: 0,
+            ack_bits: 0,
+        };
+        encode_reliable_msg_into(placeholder, msg, &mut self.tx_buf)
     }
 
     /// Sends an LMP2 encrypted unreliable 3D proximity or radio voice frame to the server.
@@ -2204,9 +2400,17 @@ impl ClientTransport {
         if self.local_player_id.is_none() {
             return Err(TransportError::NotConnected);
         }
+        let mut req = req.clone();
+        // An older server rejects the 4.0 settings bytes; it gets the look without them.
+        if !self
+            .negotiated_lmp3_caps
+            .contains(crate::lmp3::Lmp3Capabilities::V4_APPEARANCE_EXT)
+        {
+            req.appearance.settings.clear();
+        }
         let pkt = self
             .reliable
-            .queue_reliable(ReliableMsg::CharacterCreate(req.clone()), Instant::now());
+            .queue_reliable(ReliableMsg::CharacterCreate(req), Instant::now());
         self.send_packet(&pkt)
     }
 
@@ -2317,7 +2521,18 @@ impl ClientTransport {
         // 3. Enforce handshake / idle timeouts.
         match self.status {
             ConnectionStatus::Connecting => {
-                if now.saturating_duration_since(self.connect_started) >= self.connect_timeout {
+                // Once the encrypted session exists the server may hold the join for a while
+                // (a `playerConnecting` deferral) and sends a packet every second meanwhile:
+                // the timeout then counts from the last packet it authenticated.
+                let waited = now.saturating_duration_since(self.connect_started);
+                let quiet = if matches!(self.handshake, HandshakeState::Established(_)) {
+                    now.saturating_duration_since(self.last_heard.max(self.connect_started))
+                } else {
+                    waited
+                };
+                if quiet >= self.connect_timeout
+                    || waited >= self.connect_timeout.max(MAX_DEFERRED_CONNECT_WAIT)
+                {
                     let reason =
                         "No answer from the server. It may be offline or unreachable, or your AmericasM may be out of date: start AmericasM from its shortcut, which updates it."
                             .to_owned();
@@ -2427,6 +2642,7 @@ impl ClientTransport {
         if self.status == ConnectionStatus::Connected && !self.vehicles.is_empty() {
             let last_seen = &mut self.vehicle_last_seen;
             let vehicle_extended = &mut self.vehicle_extended;
+            let facets = &mut self.facets;
             let entity_owner_epochs = &mut self.entity_owner_epochs;
             self.vehicles.retain(|net_id, _| {
                 let keep = last_seen.get_mut(net_id).is_some_and(|receipt| {
@@ -2438,6 +2654,7 @@ impl ClientTransport {
                 if !keep {
                     last_seen.remove(net_id);
                     vehicle_extended.remove(net_id);
+                    Self::drop_entity_facets(facets, *net_id);
                     entity_owner_epochs.remove(net_id);
                 }
                 keep
@@ -2679,14 +2896,21 @@ impl ClientTransport {
                         self.authenticated_server_ed_pub = Some(server_ed_pub);
                         self.last_heard = now;
                         self.handshake = HandshakeState::Established(Box::new(cipher));
-                        let hello = self.reliable.queue_reliable(
-                            ReliableMsg::Hello {
-                                protocol_version: PROTOCOL_VERSION,
-                                nickname: self.nickname.clone(),
-                                ped_model: self.ped_model,
-                            },
-                            now,
-                        );
+                        let hello = ReliableMsg::Hello {
+                            protocol_version: PROTOCOL_VERSION,
+                            nickname: self.nickname.clone(),
+                            ped_model: self.ped_model,
+                        };
+                        // A nickname the wire cannot carry would leave the Events lane wedged
+                        // behind a Hello that never leaves; say why instead of timing out.
+                        if let Err(err) = self.reliable_encodes(&hello) {
+                            let reason =
+                                format!("Your nickname cannot be sent to the server: {err}.");
+                            self.reset_disconnected(Some(reason.clone()));
+                            events.push(ClientEvent::Disconnected { reason });
+                            return;
+                        }
+                        let hello = self.reliable.queue_reliable(hello, now);
                         let _ = self.send_packet(&hello);
                     }
                     Err(err) => {
@@ -2720,7 +2944,14 @@ impl ClientTransport {
                         self.handle_skipped_packet(skipped, now, now_ms, events);
                     }
                     Err(err) => {
-                        tracing::debug!(%err, "dropping malformed inner server packet");
+                        // A known message that does not decode must still be consumed on its
+                        // lane, as an unknown tag is, or the lane stalls behind it for good.
+                        if let Some(skipped) = undecodable_reliable_header(&self.plain_rx_buf) {
+                            tracing::warn!(%err, tag = skipped.tag, "skipping a reliable server message that does not decode");
+                            self.handle_skipped_packet(skipped, now, now_ms, events);
+                        } else {
+                            tracing::debug!(%err, "dropping malformed inner server packet");
+                        }
                     }
                 }
             }
@@ -2984,6 +3215,7 @@ impl ClientTransport {
                             self.vehicles.remove(&victim);
                             self.vehicle_last_seen.remove(&victim);
                             self.vehicle_extended.remove(&victim);
+                            Self::drop_entity_facets(&mut self.facets, victim);
                             self.entity_owner_epochs.remove(&victim);
                         } else {
                             continue;
@@ -3096,6 +3328,7 @@ impl ClientTransport {
                 | UnreliableMsg::LocalVehicleState(_)
                 | UnreliableMsg::LocalVehicleStateStamped { .. }
                 | UnreliableMsg::LocalNpcBatch(_)
+                | UnreliableMsg::Facets(_)
                 | UnreliableMsg::Keepalive { .. },
             )
             | PacketPayload::AckOnly => {}
@@ -3125,6 +3358,7 @@ impl ClientTransport {
                 self.vehicles.remove(&id);
                 self.vehicle_last_seen.remove(&id);
                 self.vehicle_extended.remove(&id);
+                Self::drop_entity_facets(&mut self.facets, id);
                 self.entity_owner_epochs.remove(&id);
             }
             if self.removed_vehicles.len() < MAX_CLIENT_VEHICLES
@@ -3245,6 +3479,10 @@ impl ClientTransport {
                     self.retired_pose_ticks.insert(player_id, tick);
                 }
                 self.pending_snapshot_seen.remove(&player_id);
+                // The server replays a player's facets when they come back into view.
+                self.facets.retain(|(target, _), _| {
+                    *target != crate::facet::FacetTarget::Player(player_id)
+                });
                 // A routing-bucket hop is not a disconnect: the server never replays player bags
                 // on return, so keep appearance/health/downed instead of wiping them.
                 let departure = if reason == "routing_bucket" {
@@ -3444,7 +3682,12 @@ impl ClientTransport {
                                 self.state_bags.prune_scoped_target(target);
                                 if let BagTarget::Entity(net_id) = target {
                                     self.vehicle_extended.remove(&net_id);
+                                    Self::drop_entity_facets(&mut self.facets, net_id);
                                     self.entity_owner_epochs.remove(&net_id);
+                                } else if let BagTarget::Player(pid) = target {
+                                    self.facets.retain(|(t, _), _| {
+                                        *t != crate::facet::FacetTarget::Player(pid)
+                                    });
                                 }
                             }
                         }
@@ -3597,6 +3840,7 @@ impl ClientTransport {
                 });
             }
             ReliableMsg::StateBagDelta(delta) => self.receive_bag_delta(delta),
+            ReliableMsg::Facets(deltas) => self.receive_facets(deltas),
             ReliableMsg::StateBagBatch(deltas) => {
                 for delta in deltas {
                     self.receive_bag_delta(delta);
@@ -4093,6 +4337,8 @@ impl ClientTransport {
         self.negotiated_lmp3_caps = crate::lmp3::Lmp3Capabilities::NONE;
         self.entity_owner_epochs.clear();
         self.vehicle_extended.clear();
+        self.facets.clear();
+        self.facet_rev = self.facet_rev.wrapping_add(1);
         self.shared_npcs.clear();
         self.shared_npc_last_tick.clear();
         self.pending_npc_assignments.clear();
@@ -5512,6 +5758,7 @@ mod tests {
         v.model = 4;
         c.handle_packet(vehicle_update(0, vec![v.clone()]), now, 230, &mut events);
         c.drop_removed_vehicles(u32::MAX - 1, &[id], now);
+        assert!(!c.vehicle_removed(id));
         assert_eq!(
             c.vehicles().get(&id),
             Some(&v),
@@ -6304,6 +6551,7 @@ mod tests {
 
         // A player cannot delete vehicles for everyone, and engine events never reach scripts.
         client.handle_reliable(removed(PlayerId(2), 21), now, 110, &mut events);
+        assert!(!client.vehicle_removed(NetEntityId(10)));
         assert!(client.vehicles().contains_key(&NetEntityId(10)));
         assert!(
             !events
@@ -6313,6 +6561,7 @@ mod tests {
 
         // The server's deletion drops the car at once; the other car stays.
         client.handle_reliable(removed(PlayerId::SERVER, 21), now, 120, &mut events);
+        assert!(client.vehicle_removed(NetEntityId(10)));
         assert!(!client.vehicles().contains_key(&NetEntityId(10)));
         assert!(client.vehicles().contains_key(&NetEntityId(11)));
 
@@ -6321,6 +6570,7 @@ mod tests {
         assert!(!client.vehicles().contains_key(&NetEntityId(10)));
         // ...a newer one can (the id was reused for a new car).
         client.handle_packet(snap(3, 22, vec![veh(10, 4.0)]), now, 140, &mut events);
+        assert!(!client.vehicle_removed(NetEntityId(10)));
         assert_eq!(client.vehicles()[&NetEntityId(10)].pos[0], 4.0);
 
         // Tombstones expire with the stale timeout.

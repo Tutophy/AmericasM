@@ -58,6 +58,9 @@ impl ConnectTarget {
 /// so a bare IPv6 with no port is bracketed whole; `[v6]:port` is passed through).
 pub fn build_join_link(endpoint: &str) -> String {
     let e = endpoint.trim();
+    if crate::hub::catalog::is_directory_join_link(e) {
+        return e.to_owned();
+    }
     if !e.starts_with('[') && e.matches(':').count() > 1 {
         format!("americasm://connect/[{e}]")
     } else {

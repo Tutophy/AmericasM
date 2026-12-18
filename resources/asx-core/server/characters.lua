@@ -36,6 +36,23 @@ function ASXChars.cleanSkin(skin)
     return any and out or nil
 end
 
+local function defaultSkin(sex)
+    return {
+        model = sex == "f" and "0x7993ed5ca8978529" or "0x682f75490eda43fb",
+        hair = 1,
+        hairColor = 1,
+        beard = 0,
+        eyebrows = 1,
+        top = 1,
+        pants = 1,
+        shoes = 1,
+        accessories = 0,
+        hat = 0,
+        glasses = 0,
+        undershirt = 0,
+    }
+end
+
 local function decodeTable(text)
     local v = ASXJson.decode(text)
     return type(v) == "table" and v or nil
@@ -146,12 +163,6 @@ function ASXChars.create(src, data)
         if (tonumber(row.taken) or 0) > 0 then
             return false, "that slot is already used"
         end
-        local skin = nil
-        if type(GetStateBag) == "function" then
-            local okBag, bag = pcall(GetStateBag, "player:" .. src, "character:appearance")
-            local cleaned = okBag and type(bag) == "string" and ASXChars.cleanSkin(decodeTable(bag)) or nil
-            skin = cleaned and ASXJson.encode(cleaned) or nil
-        end
         local now = ASX.now()
         local metadata = ASXJson.encode(ASXConfig.startingMetadata)
         local m = ASXConfig.startingMoney
@@ -161,7 +172,7 @@ function ASXChars.create(src, data)
                 upsertUserStep(src, identifier),
                 {
                     query = "INSERT INTO asx_characters (citizenid, identifier, slot, firstname, lastname, dob, sex, height, phone, cash, bank, black_money, job, job_grade, metadata, skin, created_at, last_played) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
-                    values = { cid, identifier, slot, clean.firstname, clean.lastname, clean.dob, clean.sex, clean.height, randomPhone(), m.cash, m.bank, m.black_money, ASXConfig.startingJob, metadata, skin, now, now },
+                    values = { cid, identifier, slot, clean.firstname, clean.lastname, clean.dob, clean.sex, clean.height, randomPhone(), m.cash, m.bank, m.black_money, ASXConfig.startingJob, metadata, nil, now, now },
                 },
                 {
                     query = "INSERT INTO asx_stashes (inv_id, kind, label, owner, max_slots, max_weight, created_at) VALUES (?, 'player', 'Pockets', ?, ?, ?, ?)",
@@ -281,8 +292,11 @@ local function load(src, citizenid, spawn)
     if type(SetPlayerRoutingBucket) == "function" then
         pcall(SetPlayerRoutingBucket, src, 0)
     end
-    local skin = row.skin and ASXChars.cleanSkin(decodeTable(row.skin))
-    if skin and type(SetPlayerAppearance) == "function" then
+    local skin = defaultSkin(row.sex)
+    for k, v in pairs(row.skin and ASXChars.cleanSkin(decodeTable(row.skin)) or {}) do
+        skin[k] = v
+    end
+    if type(SetPlayerAppearance) == "function" then
         pcall(SetPlayerAppearance, src, skin)
     end
     placePlayer(src, row, spawn)

@@ -920,6 +920,10 @@ enable_police true
 enable_wanted_police true
 # Police scanner and dispatch chatter for players.
 police_chatter false
+# Nearby players see temporary markers for thrown or fired items by default.
+# setr sync_projectiles false
+# Car radio sync for players (on by default).
+vehicle_radio true
 # Ambient story and world NPC encounters.
 enable_npc_encounters true
 # Ambient traffic and pedestrians (0.0 = empty, 1.0 = full).
@@ -1000,6 +1004,8 @@ shop_zones.harbor_barber_1 "barber | Back Alley Barber | -5364.0, 3456.1, 66.8 |
 
 ## Resources -------------------------------------------------------------------
 resources_dir "resources"
+# Script cameras are on by default. Uncomment to disable them for all clients.
+# setr script_cameras false
 # Restart a resource by itself shortly after one of its files is saved (--dev turns it on).
 hot_reload false
 # `ensure <name>` starts a resource; `ensure [folder]` starts every resource in resources/[folder].

@@ -9,6 +9,12 @@
   const $ = (id) => document.getElementById(id);
   const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 
+  function asList(value) {
+    if (Array.isArray(value)) return value;
+    if (value && typeof value === "object") return Object.values(value);
+    return [];
+  }
+
   function post(callback, payload) {
     const envelope = { callback: callback, reqId: reqId++, payload: payload || {} };
     if (window.parent && window.parent !== window) {
@@ -66,7 +72,7 @@
     $("title").textContent = d.label;
     $("cash").textContent = money.format(d.cash);
     $("bank").textContent = money.format(d.bank);
-    $("list").replaceChildren(...d.units.map((u) => {
+    $("list").replaceChildren(...asList(d.units).map((u) => {
       const card = el("article", "bill");
       const left = el("div");
       left.appendChild(el("div", "bill-title", u.label));

@@ -672,7 +672,7 @@ fn v2_1_multiframe_z_order_cap_16_focus_lease_and_inbound_parsing() {
         Err(NuiError::UnknownCallback(_))
     ));
 
-    // Hard cap: MAX_ACTIVE_NUI_FRAMES = 16 (already have 2 mounted: chat-ui, loading-ui).
+    // Hard cap: MAX_ACTIVE_NUI_FRAMES = 64 (already have 2 mounted: chat-ui, loading-ui).
     for i in 0..(MAX_ACTIVE_NUI_FRAMES - nui.mounted_frame_count()) {
         let name = format!("extra-ui-{i}");
         let url = format!("https://americasm-nui.local/{name}/ui/index.html");
@@ -685,7 +685,7 @@ fn v2_1_multiframe_z_order_cap_16_focus_lease_and_inbound_parsing() {
             "https://americasm-nui.local/overflow-ui/ui/index.html",
             NuiLayer::Modal
         ),
-        Err(NuiError::FrameLimitExceeded { max: 16 })
+        Err(NuiError::FrameLimitExceeded { max: MAX_ACTIVE_NUI_FRAMES })
     ));
 
     // Inbound WebMessageReceived parsing enforces exact origin + XSS screening.
@@ -729,6 +729,21 @@ fn v2_1_multiframe_z_order_cap_16_focus_lease_and_inbound_parsing() {
         },
         "fallback should expose exact attach failure reason, got '{}'",
         fallback.last_attach_detail()
+    );
+
+    // A server's `nui_max_frames` raises or lowers the limit within 1..=256.
+    assert_eq!(nui.set_max_frames(1000), 256);
+    assert_eq!(nui.set_max_frames(0), 1);
+    assert_eq!(nui.max_frames(), 1);
+    assert!(matches!(
+        nui.mount_frame("extra-over", "https://americasm-nui.local/extra-over/ui/index.html", NuiLayer::Hud),
+        Err(NuiError::FrameLimitExceeded { max: 1 })
+    ));
+    nui.set_max_frames(MAX_ACTIVE_NUI_FRAMES + 1);
+    assert!(
+        nui.mount_frame("extra-over", "https://americasm-nui.local/extra-over/ui/index.html", NuiLayer::Hud)
+            .is_ok(),
+        "a higher limit lets one more frame in"
     );
 }
 
@@ -1501,4 +1516,52 @@ fn svg_namespace_names_pass_the_csp_audit_but_real_urls_do_not() {
     ] {
         assert!(americasm_nui::security::audit_nui_asset_csp("ui/assets/logo.svg", bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn closing_one_frame_hands_nui_focus_back_to_the_frame_that_still_wants_it() {
+    let mut nui = NuiManager::new_headless();
+    nui.set_nui_focus_for("selector", true, true);
+    nui.set_nui_focus_keep_input(false);
+    nui.set_nui_focus_for("welcome", true, true);
+    assert_eq!(nui.focus_owner(), Some("welcome"));
+
+    // The welcome card closes (Esc): the selector gets focus and cursor back.
+    nui.set_nui_focus_for("welcome", false, false);
+    assert_eq!(nui.focus_owner(), Some("selector"));
+    assert!(nui.focus().has_focus && nui.focus().has_cursor);
+    assert!(!nui.focus().should_pass_input_to_game());
+
+    // A waiting frame releasing its grant leaves the owner alone.
+    nui.set_nui_focus_for("welcome", true, true);
+    nui.set_nui_focus_for("selector", false, false);
+    assert_eq!(nui.focus_owner(), Some("welcome"));
+    assert!(nui.focus().has_focus);
+    nui.set_nui_focus_for("welcome", false, false);
+    assert_eq!(nui.focus_owner(), None);
+    assert!(!nui.focus().has_focus && !nui.focus().has_cursor);
+
+    // A stopping owner hands focus on too.
+    nui.set_nui_focus_for("selector", true, true);
+    nui.set_nui_focus_for("welcome", true, true);
+    assert!(nui.unregister_resource("welcome"));
+    assert_eq!(nui.focus_owner(), Some("selector"));
+
+    // Shift+Esc still clears everything: nothing waits to take focus back.
+    nui.set_nui_focus_for("welcome", true, true);
+    nui.emergency_release_focus();
+    assert_eq!(nui.focus_owner(), None);
+    nui.set_nui_focus_for("welcome", false, false);
+    assert_eq!(nui.focus_owner(), None);
+    assert!(!nui.focus().has_focus);
+}
+
+#[test]
+fn host_page_frame_cap_is_the_hard_maximum() {
+    // The Rust manager enforces `nui_max_frames`; the page must never drop a frame it mounts.
+    let cap = format!(
+        "const MAX_FRAMES = {};",
+        americasm_nui::NUI_FRAME_LIMIT_RANGE.end()
+    );
+    assert!(americasm_nui::HOST_SHELL_JS.contains(&cap));
 }

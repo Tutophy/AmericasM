@@ -10,6 +10,12 @@
 
   const $ = (id) => document.getElementById(id);
 
+  function asList(value) {
+    if (Array.isArray(value)) return value;
+    if (value && typeof value === "object") return Object.values(value);
+    return [];
+  }
+
   function post(callback, payload) {
     const envelope = { callback: callback, reqId: reqId++, payload: payload || {} };
     if (window.parent && window.parent !== window) {
@@ -49,7 +55,9 @@
 
   function bySlot(inv) {
     const map = {};
-    for (const s of (inv && inv.slots) || []) map[s.slot] = s;
+    for (const s of asList(inv && inv.slots)) {
+      if (s && typeof s === "object") map[s.slot] = s;
+    }
     return map;
   }
 

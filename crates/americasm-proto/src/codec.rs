@@ -11,11 +11,13 @@ use crate::state_bag::{
     BagTarget, BagValue, MAX_BAG_BYTES_LEN, MAX_BAG_KEY_LEN, MAX_BAG_STR_LEN, StateBagDelta,
 };
 use crate::sync::{
-    AnimSync, CharacterAppearance, CharacterCreateRequest, CharacterResult, DamageAck, DoorState,
+    AnimSync, AppearanceSetting, CharacterAppearance, CharacterCreateRequest, CharacterResult,
+    DamageAck, DoorState,
     MAX_VEHICLE_SEATS, MAX_VEHICLES_PER_SNAPSHOT_PACKET, MAX_VOICE_PAYLOAD_BYTES,
     OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, ShopKind, VehicleInputs,
     VehicleState, VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState,
 };
+use crate::facet::{FACET_MAX_PAYLOAD, FacetDelta, FacetTarget, MAX_FACETS_PER_MSG};
 use crate::types::{
     EventTarget, ForceTeleport, MAX_EVENT_PAYLOAD_LEN, MAX_MANIFEST_FILES_PER_PACKET,
     MAX_MANIFEST_PATH_LEN, MAX_MANIFEST_RESOURCE_LEN, MAX_PACKET_SIZE, MAX_PEERS_IN_WELCOME,
@@ -76,6 +78,8 @@ const TAG_CHARACTER_RESULT: u8 = 22;
 const TAG_STATE_BAG_BATCH: u8 = 23;
 const TAG_RESOURCE_MANIFEST: u8 = 24;
 const TAG_FORCE_TELEPORT: u8 = 25;
+/// 4.0 sync registry changes (`V4_FACETS`).
+const TAG_FACETS: u8 = 26;
 
 /// Maximum [`StateBagDelta`] entries permitted inside a single `StateBagBatch` packet.
 pub const MAX_STATE_BAGS_PER_BATCH: usize = 64;
@@ -111,6 +115,8 @@ const TAG_COMPACT_STATE_SNAPSHOT_V3: u8 = 11;
 const TAG_LOCAL_NPC_BATCH: u8 = 12;
 /// V3.0 server -> viewer compact quantized shared NPC snapshot (`V3_SHARED_NPCS`).
 const TAG_COMPACT_NPC_SNAPSHOT: u8 = 13;
+/// 4.0 latest-wins sync registry changes (`V4_FACETS`; no 4.0 facet uses it yet).
+const TAG_FACETS_UNRELIABLE: u8 = 14;
 
 // Presence bitmask for LocalNpcEntry records inside `TAG_LOCAL_NPC_BATCH`.
 const LN_HAS_NET_ID: u8 = 1 << 0;
@@ -915,13 +921,13 @@ impl DecodedPacket {
 /// True when `tag` is a reliable message tag this build can decode.
 #[inline]
 pub const fn reliable_tag_known(tag: u8) -> bool {
-    tag >= TAG_HELLO && tag <= TAG_FORCE_TELEPORT
+    tag >= TAG_HELLO && tag <= TAG_FACETS
 }
 
 /// True when `tag` is an unreliable message tag this build can decode.
 #[inline]
 pub const fn unreliable_tag_known(tag: u8) -> bool {
-    tag >= TAG_LOCAL_STATE && tag <= TAG_COMPACT_NPC_SNAPSHOT
+    tag >= TAG_LOCAL_STATE && tag <= TAG_FACETS_UNRELIABLE
 }
 
 /// Decodes a framed [`Packet`] from raw UDP bytes with strict bounds checking.
@@ -985,6 +991,24 @@ pub fn decode_packet_compat(bytes: &[u8]) -> Result<DecodedPacket, CodecError> {
     Ok(DecodedPacket::Known {
         packet: Packet { header, payload },
         trailing: r.remaining(),
+    })
+}
+
+/// For a reliable packet whose message fails to decode although its tag is known (a bug or a
+/// version mismatch on the sending side), returns the valid header so the receiver can still
+/// consume the sequence number like it does for an unknown tag. Left unconsumed, the sender
+/// retransmits the same bytes forever and every later message on the lane waits behind them.
+/// Only for use on authenticated packets; [`decode_packet_compat`] itself is unchanged.
+pub fn undecodable_reliable_header(bytes: &[u8]) -> Option<SkippedPacket> {
+    let (header, r) = decode_header(bytes).ok()?;
+    if header.flags & header_flags::KIND_MASK != header_flags::RELIABLE {
+        return None;
+    }
+    let tag = r.peek_u8().ok()?;
+    Some(SkippedPacket {
+        header,
+        reliable: true,
+        tag,
     })
 }
 
@@ -1242,6 +1266,7 @@ fn encode_reliable(w: &mut Writer<'_>, msg: &ReliableMsg) -> Result<(), CodecErr
             w.u8(TAG_CHARACTER_CREATE);
             encode_character_appearance(w, &req.appearance)?;
             encode_appearance_extras(w, &req.appearance);
+            encode_appearance_settings(w, &req.appearance)?;
         }
         ReliableMsg::ShopAppearance(req) => {
             w.u8(TAG_SHOP_APPEARANCE);
@@ -1308,6 +1333,10 @@ fn encode_reliable(w: &mut Writer<'_>, msg: &ReliableMsg) -> Result<(), CodecErr
                 w.bytes(&file.blake3);
                 w.u64(file.size);
             }
+        }
+        ReliableMsg::Facets(deltas) => {
+            w.u8(TAG_FACETS);
+            encode_facets(w, deltas)?;
         }
         ReliableMsg::ForceTeleport(tp) => {
             w.u8(TAG_FORCE_TELEPORT);
@@ -1521,6 +1550,7 @@ fn decode_reliable(r: &mut Reader<'_>) -> Result<ReliableMsg, CodecError> {
         TAG_CHARACTER_CREATE => {
             let mut appearance = decode_character_appearance(r)?;
             decode_appearance_extras(r, &mut appearance)?;
+            decode_appearance_settings(r, &mut appearance)?;
             Ok(ReliableMsg::CharacterCreate(CharacterCreateRequest {
                 appearance,
             }))
@@ -1617,6 +1647,7 @@ fn decode_reliable(r: &mut Reader<'_>) -> Result<ReliableMsg, CodecError> {
                 files,
             }))
         }
+        TAG_FACETS => Ok(ReliableMsg::Facets(decode_facets(r)?)),
         TAG_FORCE_TELEPORT => {
             let pos = r.vec3()?;
             let heading = r.f32()?;
@@ -1633,6 +1664,10 @@ fn decode_reliable(r: &mut Reader<'_>) -> Result<ReliableMsg, CodecError> {
 
 fn encode_unreliable(w: &mut Writer<'_>, msg: &UnreliableMsg) -> Result<(), CodecError> {
     match msg {
+        UnreliableMsg::Facets(deltas) => {
+            w.u8(TAG_FACETS_UNRELIABLE);
+            encode_facets(w, deltas)?;
+        }
         UnreliableMsg::LocalState(state) => {
             w.u8(TAG_LOCAL_STATE);
             encode_player_state(w, state)?;
@@ -1852,6 +1887,7 @@ fn encode_unreliable(w: &mut Writer<'_>, msg: &UnreliableMsg) -> Result<(), Code
 fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
     let tag = r.u8()?;
     match tag {
+        TAG_FACETS_UNRELIABLE => Ok(UnreliableMsg::Facets(decode_facets(r)?)),
         TAG_LOCAL_STATE => Ok(UnreliableMsg::LocalState(decode_player_state(r)?)),
         TAG_LOCAL_STATE_ACKED => {
             let acked_snapshot_tick = r.u32()?;
@@ -2133,6 +2169,66 @@ fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
         }
         other => Err(CodecError::InvalidTag(other)),
     }
+}
+
+fn encode_facets(w: &mut Writer<'_>, deltas: &[FacetDelta]) -> Result<(), CodecError> {
+    if deltas.len() > MAX_FACETS_PER_MSG {
+        return Err(CodecError::LengthLimitExceeded {
+            len: deltas.len(),
+            limit: MAX_FACETS_PER_MSG,
+        });
+    }
+    w.u8(deltas.len() as u8);
+    for d in deltas {
+        match d.target {
+            FacetTarget::Player(id) => {
+                w.u8(0);
+                w.u16(id.raw());
+            }
+            FacetTarget::Entity(id) => {
+                w.u8(1);
+                w.u32(id.raw());
+            }
+            FacetTarget::World(key) => {
+                w.u8(2);
+                w.u64(key);
+            }
+        }
+        w.u16(d.facet);
+        w.u16(d.sub);
+        w.u32(d.epoch);
+        w.u32(d.seq);
+        w.blob(&d.payload, FACET_MAX_PAYLOAD)?;
+    }
+    Ok(())
+}
+
+fn decode_facets(r: &mut Reader<'_>) -> Result<Vec<FacetDelta>, CodecError> {
+    let n = usize::from(r.u8()?);
+    if n > MAX_FACETS_PER_MSG {
+        return Err(CodecError::LengthLimitExceeded {
+            len: n,
+            limit: MAX_FACETS_PER_MSG,
+        });
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let target = match r.u8()? {
+            0 => FacetTarget::Player(PlayerId(r.u16()?)),
+            1 => FacetTarget::Entity(NetEntityId(r.u32()?)),
+            2 => FacetTarget::World(r.u64()?),
+            other => return Err(CodecError::InvalidTag(other)),
+        };
+        out.push(FacetDelta {
+            target,
+            facet: r.u16()?,
+            sub: r.u16()?,
+            epoch: r.u32()?,
+            seq: r.u32()?,
+            payload: r.blob(FACET_MAX_PAYLOAD)?,
+        });
+    }
+    Ok(out)
 }
 
 fn encode_state_bag_delta_body(
@@ -2827,21 +2923,75 @@ fn decode_character_appearance(r: &mut Reader<'_>) -> Result<CharacterAppearance
         glasses: 0,
         undershirt: 0,
         outfit: 0,
+        settings: Vec::new(),
     })
 }
 
 /// Hat, glasses and undershirt (added after the first release): written after the message's
 /// older fields and only when one is set, so messages without them keep their old bytes.
 fn encode_appearance_extras(w: &mut Writer<'_>, a: &CharacterAppearance) {
-    if a.hat != 0 || a.glasses != 0 || a.undershirt != 0 || a.outfit != 0 {
+    // Creator settings (4.0) come after the outfit, so both blocks are written before them.
+    let settings = !a.settings.is_empty();
+    if a.hat != 0 || a.glasses != 0 || a.undershirt != 0 || a.outfit != 0 || settings {
         w.u16(a.hat);
         w.u16(a.glasses);
         w.u16(a.undershirt);
     }
     // A game character's outfit (added in 1.0.0), after the three above.
-    if a.outfit != 0 {
+    if a.outfit != 0 || settings {
         w.u32(a.outfit);
     }
+}
+
+/// Version of the settings block written by [`encode_appearance_settings`].
+const APPEARANCE_SETTINGS_V1: u8 = 1;
+
+/// Creator settings (4.0) after [`encode_appearance_extras`], only when there are some:
+/// a version byte, then a length-prefixed run of `key u16, value i32` pairs. A later version
+/// can change the run; readers skip a run whose version they do not know.
+fn encode_appearance_settings(
+    w: &mut Writer<'_>,
+    a: &CharacterAppearance,
+) -> Result<(), CodecError> {
+    if a.settings.is_empty() {
+        return Ok(());
+    }
+    let mut run = Vec::with_capacity(a.settings.len() * 6);
+    for s in &a.settings {
+        run.extend_from_slice(&s.key.to_le_bytes());
+        run.extend_from_slice(&s.value.to_le_bytes());
+    }
+    w.u8(APPEARANCE_SETTINGS_V1);
+    w.blob(&run, AppearanceSetting::MAX * 6)
+}
+
+/// Reads [`encode_appearance_settings`] when the sender wrote it; absent means none.
+fn decode_appearance_settings(
+    r: &mut Reader<'_>,
+    a: &mut CharacterAppearance,
+) -> Result<(), CodecError> {
+    if r.remaining() == 0 {
+        return Ok(());
+    }
+    let version = r.u8()?;
+    let run = r.blob(1024)?;
+    if version != APPEARANCE_SETTINGS_V1 {
+        return Ok(());
+    }
+    if run.len() % 6 != 0 || run.len() / 6 > AppearanceSetting::MAX {
+        return Err(CodecError::LengthLimitExceeded {
+            len: run.len(),
+            limit: AppearanceSetting::MAX * 6,
+        });
+    }
+    a.settings = run
+        .chunks_exact(6)
+        .map(|c| AppearanceSetting {
+            key: u16::from_le_bytes([c[0], c[1]]),
+            value: i32::from_le_bytes([c[2], c[3], c[4], c[5]]),
+        })
+        .collect();
+    Ok(())
 }
 
 /// Reads [`encode_appearance_extras`] when the sender wrote it; absent means none.

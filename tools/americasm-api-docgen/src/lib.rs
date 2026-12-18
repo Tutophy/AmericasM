@@ -1,5 +1,6 @@
 //! Generates Markdown API reference (`AMERICASM_LUA_API.md`), LuaLS `---@meta`
 //! type stubs (`americasm_natives.lua`), and TypeScript ambient declarations (`americasm.d.ts`)
+//! and a machine-readable reference (`americasm-api.json`)
 //! directly from `americasm_scripting::BUILTIN_API_DOCS` and `[exports]` declarations
 //! scanned from `resources/*/resource.toml`.
 //!
@@ -25,6 +26,7 @@ use americasm_scripting::{ApiDocEntry, BUILTIN_API_DOCS};
 mod csharp;
 pub use csharp::render_csharp;
 pub mod events;
+pub mod json_api;
 pub mod named_natives;
 pub mod ts_for_lua;
 
@@ -114,12 +116,20 @@ pub fn generate_docs(out_dir: &Path, resources_dir: Option<&Path>) -> io::Result
         None => Vec::new(),
     };
     let named_lua = named_natives::render_named_natives_luals(&named);
+    let api_json = json_api::render_json(
+        env!("CARGO_PKG_VERSION"),
+        BUILTIN_API_DOCS,
+        events::BUILTIN_EVENTS,
+        &resource_exports,
+        &named,
+    );
 
     let mut files = vec![
         ("AMERICASM_LUA_API.md", md.as_str()),
         ("americasm_natives.lua", lua_meta.as_str()),
         ("americasm.d.ts", ts_dts.as_str()),
         ("API.g.cs", cs.as_str()),
+        (json_api::JSON_FILE, api_json.as_str()),
         ("CTA_LUA_API.md", md.as_str()),
         ("cta_natives.lua", lua_meta.as_str()),
     ];
@@ -710,7 +720,7 @@ server = [
         let report = generate_docs(&out_dir, Some(&res_dir)).expect("generate docs");
         assert_eq!(report.resource_count, 1);
         assert_eq!(report.export_count, 2);
-        assert_eq!(report.written_files.len(), 14);
+        assert_eq!(report.written_files.len(), 15);
 
         let lua_meta = fs::read_to_string(out_dir.join("americasm_natives.lua")).expect("read lua");
         assert!(lua_meta.contains("---@class AmericasmExports_sample_bank"));

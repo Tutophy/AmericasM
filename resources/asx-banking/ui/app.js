@@ -16,6 +16,12 @@
   const $ = (id) => document.getElementById(id);
   const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 
+  function asList(value) {
+    if (Array.isArray(value)) return value;
+    if (value && typeof value === "object") return Object.values(value);
+    return [];
+  }
+
   function post(callback, payload) {
     const envelope = { callback: callback, reqId: reqId++, payload: payload || {} };
     if (window.parent && window.parent !== window) {
@@ -64,6 +70,7 @@
 
   function fillList(id, rows, emptyText) {
     const list = $(id);
+    rows = asList(rows);
     list.replaceChildren(...rows.map(txRow));
     if (rows.length === 0) list.appendChild(el("li", "empty", emptyText));
   }
@@ -80,12 +87,12 @@
     const atm = d.place.kind !== "bank";
     $("deposit").classList.toggle("hidden", atm);
     $("atm-note").classList.toggle("hidden", !atm);
-    fillList("recent", (d.history || []).slice(0, 5), "No transactions yet.");
+    fillList("recent", asList(d.history).slice(0, 5), "No transactions yet.");
     $("tab-company").classList.toggle("hidden", !d.company);
     if (d.company) {
       $("company-label").textContent = d.company.label + " · company balance";
       $("company-balance").textContent = money.format(d.company.balance);
-      fillList("company-history", (d.companyHistory || []).slice(0, 8), "No company transactions yet.");
+      fillList("company-history", asList(d.companyHistory).slice(0, 8), "No company transactions yet.");
     }
     if (state.view === "company" && !d.company) show("overview");
   }
@@ -96,7 +103,7 @@
     ["overview", "transfer", "history", "company"].forEach((v) => $("view-" + v).classList.toggle("hidden", v !== view));
     $("view-title").textContent = TITLES[view];
     if (view === "history") {
-      state.history = (state.data && state.data.history) || [];
+      state.history = asList(state.data && state.data.history);
       fillList("history", state.history, "No transactions yet.");
       $("more").classList.toggle("hidden", state.history.length < 20);
     }
@@ -130,7 +137,7 @@
     if (msg.action === "open") {
       state.data = data;
       $("screen").classList.remove("hidden");
-      $("quick").replaceChildren(...(data.quickAmounts || []).map((n) => {
+      $("quick").replaceChildren(...asList(data.quickAmounts).map((n) => {
         const chip = el("button", "chip", money.format(n));
         chip.type = "button";
         chip.addEventListener("click", () => ($("amount").value = String(n)));
@@ -155,9 +162,10 @@
     } else if (msg.action === "history") {
       const res = data.res || {};
       if (!res.ok) return toast(res.error || "Could not load history", false);
-      state.history = state.history.concat(res.history || []);
+      const page = asList(res.history);
+      state.history = state.history.concat(page);
       fillList("history", state.history, "No transactions yet.");
-      $("more").classList.toggle("hidden", (res.history || []).length < 20);
+      $("more").classList.toggle("hidden", page.length < 20);
     }
   }
 

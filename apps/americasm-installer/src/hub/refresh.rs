@@ -4,7 +4,9 @@ use super::catalog::{
     canonical_endpoint_key, find_selected_index, mark_internet_stale, mark_lan_stale,
     merge_internet_discovery, merge_lan_discovery,
 };
-use super::trust::{MasterlistServerTrust, parse_masterlist_trust_json};
+use super::trust::{
+    MasterlistServerTrust, parse_masterlist_locale_json, parse_masterlist_trust_json,
+};
 use super::{
     HubPingResult, HubServerEntry, apply_ping_result, mark_ping_offline, probe_server_udp,
 };
@@ -12,7 +14,7 @@ use americasm_browser::{
     CTA_LAN_PING_PORT, LanDiscoveryEntry, LanScanner, fetch_masterlist_servers,
 };
 use americasm_proto::{
-    DEFAULT_PUBLIC_MASTERLIST_URL, ServerListing, parse_server_listings_json,
+    DEFAULT_PUBLIC_MASTERLIST_URL, ServerListing,
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -47,6 +49,9 @@ pub enum Update {
         lan_failed: bool,
     },
     Trust(HashMap<String, MasterlistServerTrust>),
+    /// Each listed server's language by canonical endpoint; a listed server missing here is
+    /// international.
+    Locales(HashMap<String, String>),
     Status(Vec<Result<HubPingResult, String>>),
     Finished,
 }
@@ -55,7 +60,7 @@ impl Update {
     pub fn generation(&self) -> Option<u64> {
         match self {
             Self::Discovered { generation, .. } => Some(*generation),
-            Self::Trust(_) | Self::Status(_) | Self::Finished => None,
+            Self::Trust(_) | Self::Locales(_) | Self::Status(_) | Self::Finished => None,
         }
     }
 
@@ -114,6 +119,13 @@ impl Update {
                     if let Some(&trust) = trust_map.get(&key) {
                         entry.apply_masterlist_trust(trust);
                     }
+                }
+            }
+            Self::Locales(locales) => {
+                for entry in entries.iter_mut().filter(|e| e.listed) {
+                    entry.locale = locales
+                        .get(&canonical_endpoint_key(&entry.endpoint))
+                        .cloned();
                 }
             }
             Self::Status(batch) => {
@@ -328,9 +340,16 @@ pub fn select_probe_targets<'a>(
     selected
 }
 
+/// What the directory gave: the listings, then trust and languages by canonical endpoint.
+pub type DirectoryFetch = (
+    Vec<ServerListing>,
+    HashMap<String, MasterlistServerTrust>,
+    HashMap<String, String>,
+);
+
 enum SourceDone {
     Lan(Option<Vec<LanDiscoveryEntry>>),
-    Internet(Option<(Vec<ServerListing>, HashMap<String, MasterlistServerTrust>)>),
+    Internet(Option<DirectoryFetch>),
 }
 
 /// Fetches the masterlist `/v1/servers` directory AND parses optional 3.0 `AmericasM-Ops` trust
@@ -339,7 +358,7 @@ enum SourceDone {
 pub fn fetch_masterlist_servers_and_trust(
     base_url: &str,
     timeout: Duration,
-) -> Option<(Vec<ServerListing>, HashMap<String, MasterlistServerTrust>)> {
+) -> Option<DirectoryFetch> {
     let trimmed = base_url.trim().trim_end_matches('/');
     if let Some(after_scheme) = trimmed.strip_prefix("https://") {
         let authority = after_scheme.split('/').next().unwrap_or("");
@@ -361,17 +380,18 @@ pub fn fetch_masterlist_servers_and_trust(
                     2 * 1024 * 1024,
                     timeout,
                 ) && let Ok(body) = std::str::from_utf8(&bytes)
-                    && let Ok(listings) = parse_server_listings_json(body)
+                    && let Ok(listings) = super::catalog::directory_listings(body)
                 {
                     let trust = parse_masterlist_trust_json(body);
-                    return Some((listings, trust));
+                    let locales = parse_masterlist_locale_json(body);
+                    return Some((listings, trust, locales));
                 }
             }
         }
     }
     fetch_masterlist_servers(base_url, timeout)
         .ok()
-        .map(|listings| (listings, HashMap::new()))
+        .map(|listings| (listings, HashMap::new(), HashMap::new()))
 }
 
 pub fn start(
@@ -437,7 +457,7 @@ pub(crate) fn start_with_sources_and_visible(
         entries,
         visible_endpoints,
         generation,
-        move || fetch_directory().map(|v| (v, HashMap::new())),
+        move || fetch_directory().map(|v| (v, HashMap::new(), HashMap::new())),
         scan_lan,
         probe_udp,
         notify,
@@ -448,7 +468,7 @@ pub(crate) fn start_with_sources_and_trust(
     entries: Vec<HubServerEntry>,
     visible_endpoints: Vec<String>,
     generation: u64,
-    fetch_directory: impl FnOnce() -> Option<(Vec<ServerListing>, HashMap<String, MasterlistServerTrust>)>
+    fetch_directory: impl FnOnce() -> Option<DirectoryFetch>
         + Send
         + 'static,
     scan_lan: impl FnOnce() -> Option<Vec<LanDiscoveryEntry>> + Send + 'static,
@@ -523,7 +543,7 @@ pub(crate) fn start_with_sources_and_trust(
                     }
                     SourceDone::Internet(listing_opt) => {
                         directory_failed = listing_opt.is_none();
-                        let (raw_listings, trust_map) = listing_opt.unwrap_or_default();
+                        let (raw_listings, trust_map, locales) = listing_opt.unwrap_or_default();
                         let listings = raw_listings
                             .into_iter()
                             .take(super::catalog::MAX_LISTED)
@@ -544,6 +564,9 @@ pub(crate) fn start_with_sources_and_trust(
                             return;
                         }
                         if !trust_map.is_empty() && !deliver(Update::Trust(trust_map)) {
+                            return;
+                        }
+                        if !directory_failed && !deliver(Update::Locales(locales)) {
                             return;
                         }
                     }
@@ -587,6 +610,28 @@ pub(crate) fn start_with_sources_and_trust(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locales_set_each_listed_server_and_clear_the_rest() {
+        let row = |ep: &str, listed: bool, locale: Option<&str>| HubServerEntry {
+            endpoint: ep.to_owned(),
+            listed,
+            locale: locale.map(str::to_owned),
+            ..Default::default()
+        };
+        let mut entries = vec![
+            row("203.0.113.5:30120", true, None),
+            row("203.0.113.6:30120", true, Some("de-DE")),
+            row("192.168.1.9:30120", false, None),
+        ];
+        let mut locales = HashMap::new();
+        locales.insert(canonical_endpoint_key("203.0.113.5:30120"), "pt-BR".to_owned());
+        locales.insert(canonical_endpoint_key("192.168.1.9:30120"), "pl-PL".to_owned());
+        Update::Locales(locales).apply(&mut entries);
+        assert_eq!(entries[0].locale.as_deref(), Some("pt-BR"));
+        assert_eq!(entries[1].locale, None, "a server that dropped its locale is international");
+        assert_eq!(entries[2].locale, None, "only the internet list carries a language");
+    }
 
     #[test]
     fn hub_refresh_does_not_send_directory_probes_to_local_addresses() {

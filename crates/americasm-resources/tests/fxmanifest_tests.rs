@@ -213,6 +213,44 @@ fn legacy_resource_lua_and_path_traversal() {
 }
 
 #[test]
+fn provide_resolves_only_unambiguous_missing_names() {
+    let mut manifests = std::collections::BTreeMap::new();
+    for name in ["first", "second"] {
+        let provider = parse_resource_toml(&format!(
+            "[resource]\nname = '{name}'\nversion = '1.0.0'\nprovides = ['legacy']\n"
+        )).unwrap();
+        manifests.insert(name.to_owned(), provider);
+    }
+    let target = ["legacy".to_owned()];
+    let error = americasm_resources::resolve_start_order(&manifests, &target).unwrap_err();
+    assert!(error.to_string().contains("multiple providers"), "{error}");
+    let real = parse_resource_toml("[resource]\nname = 'legacy'\nversion = '1.0.0'\n").unwrap();
+    manifests.insert("legacy".into(), real);
+    assert_eq!(americasm_resources::resolve_start_order(&manifests, &target).unwrap(), target);
+}
+
+#[test]
+fn provide_resolves_dependencies_after_manifest_round_trip() {
+    let root = unique_temp_dir("provide");
+    let provider = root.join("replacement");
+    write(&provider, "fxmanifest.lua", "fx_version 'cerulean'\ngame 'gta5'\nversion '1.0.0'\nprovide 'legacy'\nserver_script 'main.js'");
+    write(&provider, "main.js", "");
+    write(&root, "consumer/resource.toml", "[resource]\nname = \"consumer\"\nversion = \"1.0.0\"\ndependencies = [\"legacy\"]\n[scripts]\nserver = [\"main.lua\"]\n");
+    write(&root, "consumer/main.lua", "");
+    let mut catalog = ResourceCatalog::new(&root);
+    for _ in 0..2 {
+        let (_, errors) = catalog.refresh();
+        assert!(errors.is_empty(), "{errors:?}");
+        let manifests = catalog.discovered().iter()
+            .map(|(name, bundle)| (name.clone(), bundle.manifest.clone()))
+            .collect();
+        let order = americasm_resources::resolve_start_order(&manifests, &["consumer".into()]).unwrap();
+        assert_eq!(order, ["replacement", "consumer"]);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn catalog_imports_fxmanifest_and_scans_category_folders() {
     let resources = unique_temp_dir("catalog");
     // Native resource at the top level.

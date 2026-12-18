@@ -68,9 +68,13 @@ visibility = "public"
 # list only gets "Player" once per connected player. Set sv_privacy_player = false to publish the
 # real names. Raise sv_privacy_join_epoch to get a new join link; the old one stops working.
 # The list of resources is always public.
-sv_privacy = false
+sv_privacy = true
 # sv_privacy_player = false
 sv_privacy_join_epoch = 0
+
+# The server's language on the server list: ONE BCP 47 tag such as pt-BR, en or pl-PL, set as
+# locale = "pt-BR" under [server_info_convars] (in server.cfg: sets locale "pt-BR"). Left out, or
+# not a single tag (a list such as "pt-BR,en-US"), the server is listed as International.
 
 # Restrict joins to Ed25519 cta: identities listed in whitelist_ids / SQLite whitelist.
 # true: only whitelisted identities may join, and the server is marked "Whitelist" on
@@ -94,6 +98,10 @@ enable_wanted_police = true
 # Police scanner and dispatch chatter for players. Off unless you turn it on
 # (server.cfg: `setr police_chatter true`).
 police_chatter = false
+
+# Car radio sync for players. On by default; set `false` to turn it off
+# (server.cfg: `setr vehicle_radio false`).
+vehicle_radio = true
 
 # Enable or suppress ambient story/world NPC encounters.
 enable_npc_encounters = true

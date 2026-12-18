@@ -127,11 +127,17 @@ impl Output {
 
 type Job = (String, mpsc::Sender<Result<String, String>>);
 
+#[derive(Default)]
+struct WorkerState {
+    next_generation: u64,
+    current: Option<(u64, mpsc::Sender<Job>)>,
+}
+
 /// The compiler, on its own thread. Loading it takes about half a second, so keep one while
 /// several scripts compile; it unloads itself when idle and loads again when needed.
 #[derive(Default)]
 pub struct Compiler {
-    jobs: std::sync::Mutex<Option<mpsc::Sender<Job>>>,
+    jobs: std::sync::Arc<std::sync::Mutex<WorkerState>>,
 }
 
 impl Compiler {
@@ -150,44 +156,92 @@ impl Compiler {
     }
 
     fn send(&self, json: String) -> Result<mpsc::Receiver<Result<String, String>>, String> {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        self.send_with_idle(json, IDLE)
+    }
+
+    fn send_with_idle(
+        &self,
+        json: String,
+        idle: Duration,
+    ) -> Result<mpsc::Receiver<Result<String, String>>, String> {
+        let mut state = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+
         let (reply, answer) = mpsc::channel();
         let mut job = (json, reply);
-        if let Some(tx) = jobs.as_ref() {
+
+        if let Some((_, tx)) = state.current.as_ref() {
             match tx.send(job) {
                 Ok(()) => return Ok(answer),
-                // The thread went idle and left.
                 Err(mpsc::SendError(back)) => job = back,
             }
         }
+
+        let generation = state.next_generation;
+        state.next_generation = state.next_generation.wrapping_add(1);
+
         let (tx, rx) = mpsc::channel();
+        let shared = std::sync::Arc::downgrade(&self.jobs);
+
         std::thread::Builder::new()
             .name("typescript".to_owned())
             .stack_size(THREAD_STACK)
-            .spawn(move || serve(&rx))
+            .spawn(move || serve(rx, shared, generation, idle))
             .map_err(|e| format!("TypeScript compiler thread: {e}"))?;
+
         tx.send(job)
             .map_err(|_| "the TypeScript compiler did not start".to_owned())?;
-        *jobs = Some(tx);
+
+        state.current = Some((generation, tx));
+
         Ok(answer)
     }
 }
+fn serve(
+    jobs: mpsc::Receiver<Job>,
+    shared: std::sync::Weak<std::sync::Mutex<WorkerState>>,
+    generation: u64,
+    idle: Duration,
+) {
+    let Ok(first) = jobs.recv() else {
+        return;
+    };
 
-fn serve(jobs: &mpsc::Receiver<Job>) {
-    let Ok(first) = jobs.recv() else { return };
     let mut engine = Engine::load();
     let mut next = Some(first);
+
     while let Some((json, reply)) = next {
         let result = match &engine {
             Ok(e) => e.compile(json),
             Err(why) => Err(why.clone()),
         };
-        // After a failure inside the compiler its state is unknown: start again.
+
         if result.is_err() {
             engine = Engine::load();
         }
+
         let _ = reply.send(result);
-        next = jobs.recv_timeout(IDLE).ok();
+
+        next = match jobs.recv_timeout(idle) {
+            Ok(job) => Some(job),
+
+            Err(mpsc::RecvTimeoutError::Timeout) => receive_after_idle(&jobs, &shared, generation),
+
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(shared) = shared.upgrade() {
+                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+
+                    if state
+                        .current
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == generation)
+                    {
+                        state.current = None;
+                    }
+                }
+
+                None
+            }
+        };
     }
 }
 
@@ -224,10 +278,8 @@ impl Engine {
     fn compile(&self, json: String) -> Result<String, String> {
         self.deadline.set(Some(Instant::now() + COMPILE_TIMEOUT));
         let result = self.context.with(|c| {
-            let compile: rquickjs::Function = c
-                .globals()
-                .get("compile")
-                .map_err(|e| js_error(&c, &e))?;
+            let compile: rquickjs::Function =
+                c.globals().get("compile").map_err(|e| js_error(&c, &e))?;
             compile
                 .call::<_, String>((json,))
                 .map_err(|e| js_error(&c, &e))
@@ -249,6 +301,32 @@ fn js_error(c: &rquickjs::Ctx<'_>, e: &rquickjs::Error) -> String {
 /// Changes whenever a different compiler is built in, so cached Lua is not reused across it.
 pub fn compiler_fingerprint() -> String {
     blake3::hash(COMPILER).to_hex().to_string()
+}
+
+fn receive_after_idle(
+    jobs: &mpsc::Receiver<Job>,
+    shared: &std::sync::Weak<std::sync::Mutex<WorkerState>>,
+    generation: u64,
+) -> Option<Job> {
+    let shared = shared.upgrade()?;
+    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+
+    if !state
+        .current
+        .as_ref()
+        .is_some_and(|(id, _)| *id == generation)
+    {
+        return None;
+    }
+
+    match jobs.try_recv() {
+        Ok(job) => Some(job),
+
+        Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => {
+            state.current = None;
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -299,5 +377,6 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
-    }
+}
+
 }

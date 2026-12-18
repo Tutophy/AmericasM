@@ -15,6 +15,26 @@ enum VisitState {
     Visited,
 }
 
+pub(crate) fn resolve_provider<'a, T>(
+    resources: &'a BTreeMap<String, T>,
+    name: &str,
+    manifest: impl Fn(&T) -> &ResourceManifest,
+) -> Result<Option<(&'a String, &'a T)>, ResourceError> {
+    if let Some(real) = resources.get_key_value(name) {
+        return Ok(Some(real));
+    }
+    let mut matches = resources.iter().filter(|(_, resource)| {
+        manifest(resource).resource.provides.iter().any(|alias| alias == name)
+    });
+    let found = matches.next();
+    if matches.next().is_some() {
+        return Err(ResourceError::InvalidManifest(format!(
+            "multiple providers for '{name}'"
+        )));
+    }
+    Ok(found)
+}
+
 /// Resolves the deterministic start order for `targets` (and all transitive dependencies)
 /// from `manifests`.
 ///
@@ -30,9 +50,8 @@ pub fn resolve_start_order(
     let mut order: Vec<String> = Vec::new();
 
     for target in targets {
-        if !manifests.contains_key(target) {
-            return Err(ResourceError::MissingResource(target.clone()));
-        }
+        let (target, _) = resolve_provider(manifests, target, |m| m)?
+            .ok_or_else(|| ResourceError::MissingResource(target.clone()))?;
         dfs(target, manifests, &mut state, &mut stack, &mut order)?;
     }
     Ok(order)
@@ -71,7 +90,7 @@ fn dfs(
     stack.push(name.to_owned());
 
     for dep in &manifest.resource.dependencies {
-        let Some(dep_manifest) = manifests.get(&dep.name) else {
+        let Some((provider, dep_manifest)) = resolve_provider(manifests, &dep.name, |m| m)? else {
             return Err(ResourceError::MissingDependency {
                 resource: name.to_owned(),
                 dependency: dep.name.clone(),
@@ -88,7 +107,7 @@ fn dfs(
                 });
             }
         }
-        dfs(&dep.name, manifests, state, stack, order)?;
+        dfs(provider, manifests, state, stack, order)?;
     }
 
     stack.pop();

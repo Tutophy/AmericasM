@@ -533,11 +533,12 @@ impl AssetHttpServer {
         let _ = thread::Builder::new()
             .name("larp-asset-io".to_owned())
             .spawn(move || {
+                let mut verified = VerifiedAssets::default();
                 while let Ok(job) = job_rx.recv() {
                     let (job_id, resp) = match job {
                         AssetWorkerJob::ReadAsset(asset_job) => {
                             let id = asset_job.job_id;
-                            (id, verify_asset_streaming_job(&asset_job))
+                            (id, verify_asset_streaming_job(&asset_job, &mut verified))
                         }
                         AssetWorkerJob::PublicWhitelist {
                             job_id,
@@ -1569,9 +1570,55 @@ fn route_request(
     ))
 }
 
-fn verify_asset_streaming_job(job: &AssetReadJob) -> AssetWorkerResult {
-    use std::io::{Seek, SeekFrom};
+/// Most files the asset worker remembers as verified.
+const MAX_VERIFIED_ASSETS: usize = 4096;
 
+/// Files the asset worker already hashed, by path, with the size and modification time they had
+/// then. A request for a file that still has both is served without reading and hashing the
+/// whole file again; any change to either makes the worker hash it again.
+#[derive(Default)]
+struct VerifiedAssets {
+    by_path: HashMap<PathBuf, (u64, SystemTime, String)>,
+    /// Files hashed so far (tests read it to see whether the cache was used).
+    hashed: u64,
+    /// Verified files read through without hashing, to load their pages before streaming.
+    read_through: u64,
+}
+
+/// Reads a file to its end and drops the bytes, so its pages are in memory before the simulation
+/// thread streams it. Returns false on a read error.
+fn read_through(file: &mut File) -> bool {
+    let mut chunk = [0u8; ASSET_READ_CHUNK_BYTES];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+impl VerifiedAssets {
+    fn is_verified(&self, path: &PathBuf, len: u64, modified: SystemTime, hash: &str) -> bool {
+        self.by_path
+            .get(path)
+            .is_some_and(|(l, m, h)| *l == len && *m == modified && h == hash)
+    }
+
+    fn remember(&mut self, path: &PathBuf, len: u64, modified: SystemTime, hash: &str) {
+        if self.by_path.len() >= MAX_VERIFIED_ASSETS && !self.by_path.contains_key(path) {
+            self.by_path.clear();
+        }
+        self.by_path
+            .insert(path.clone(), (len, modified, hash.to_owned()));
+    }
+}
+
+fn verify_asset_streaming_job(
+    job: &AssetReadJob,
+    verified: &mut VerifiedAssets,
+) -> AssetWorkerResult {
     let Ok(mut file) = File::open(&job.disk_path) else {
         return AssetWorkerResult::Immediate(build_http_response(
             "404 Not Found",
@@ -1580,6 +1627,29 @@ fn verify_asset_streaming_job(job: &AssetReadJob) -> AssetWorkerResult {
             b"asset file unavailable",
         ));
     };
+    let stamp = file
+        .metadata()
+        .ok()
+        .and_then(|m| Some((m.len(), m.modified().ok()?)));
+    if let Some((len, modified)) = stamp
+        && len <= MAX_ASSET_FILE_BYTES as u64
+        && verified.is_verified(&job.disk_path, len, modified, &job.hash)
+    {
+        // Still read the file through here, only without hashing it: the simulation thread
+        // streams it with blocking reads, so its pages must be in memory before the handoff,
+        // as the hashing pass used to ensure. A warm read costs about a sixth of read + hash.
+        if !read_through(&mut file) {
+            return AssetWorkerResult::Immediate(build_http_response(
+                "404 Not Found",
+                "text/plain",
+                &[],
+                b"asset file read failed",
+            ));
+        }
+        verified.read_through = verified.read_through.saturating_add(1);
+        return serve_verified_asset(job, file, len);
+    }
+    verified.hashed = verified.hashed.saturating_add(1);
     let mut hasher = blake3::Hasher::new();
     let mut chunk = [0u8; ASSET_READ_CHUNK_BYTES];
     let mut total_bytes: u64 = 0;
@@ -1628,6 +1698,18 @@ fn verify_asset_streaming_job(job: &AssetReadJob) -> AssetWorkerResult {
             b"asset hash mismatch (run refresh/restart)",
         ));
     }
+    if let Some((len, modified)) = stamp
+        && len == total_bytes
+    {
+        verified.remember(&job.disk_path, len, modified, &job.hash);
+    }
+    serve_verified_asset(job, file, total_bytes)
+}
+
+/// Builds the response for an asset whose contents match its manifest hash.
+fn serve_verified_asset(job: &AssetReadJob, mut file: File, total_bytes: u64) -> AssetWorkerResult {
+    use std::io::{Seek, SeekFrom};
+
     let etag = format!("\"{}\"", job.hash);
     if let Some(raw_range) = job.range_header.as_deref() {
         let range = match parse_byte_range(raw_range, total_bytes) {
@@ -1791,6 +1873,50 @@ fn build_http_response(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_unchanged_asset_is_not_hashed_again_and_a_changed_one_is() {
+        let dir = std::env::temp_dir().join(format!("asset_verify_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.bin");
+        let data = vec![7u8; 4 * 1024 * 1024];
+        std::fs::write(&path, &data).unwrap();
+        let hash = blake3::hash(&data).to_hex().to_string();
+        let job = AssetReadJob {
+            job_id: 1,
+            hash: hash.clone(),
+            rel_path: "big.bin".to_owned(),
+            disk_path: path.clone(),
+            range_header: None,
+        };
+        let mut verified = VerifiedAssets::default();
+        for _ in 0..5 {
+            assert!(matches!(
+                verify_asset_streaming_job(&job, &mut verified),
+                AssetWorkerResult::VerifiedStream { .. }
+            ));
+        }
+        assert_eq!(
+            verified.hashed, 1,
+            "an unchanged file is hashed once, not per request"
+        );
+        assert_eq!(
+            verified.read_through, 4,
+            "a verified file is still read through before it is handed to the simulation thread"
+        );
+
+        // A different file at the same path (other size and time) is hashed again and refused.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(matches!(
+            verify_asset_streaming_job(&job, &mut verified),
+            AssetWorkerResult::Immediate(_)
+        ));
+        assert_eq!(verified.hashed, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use std::net::Ipv4Addr;
 

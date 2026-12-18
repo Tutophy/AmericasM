@@ -354,6 +354,29 @@ declare function AddStateBagChangeHandler(this: void, keyFilter: string | undefi
 declare function RemoveStateBagChangeHandler(this: void, cookie: number): boolean;
 
 /**
+ * The car a player sits in and the seat: (netId, seat), or (0, -1) when the player is on foot. Seat 0 is the driver.
+ * @param playerId - The player; the local player when left out.
+ */
+declare function GetPlayerVehicle(this: void, playerId?: number): LuaMultiReturn<[number, number]>;
+
+/**
+ * The network ids of every car the script side knows about: on a client the cars in its snapshot, on the server every world car.
+ */
+declare function GetKnownVehicles(this: void): number[];
+
+/**
+ * A car's tracked state by network id, or nil for an unknown car. Fields: model, x, y, z, heading, speed, occupants (seat to player id). From the flags the driver's client sends: lights (0 off or game-controlled normal, 1 low beam, 2 high beam: the game's real light state cannot be read, so the H key and script light calls are what is tracked), indicators ({left, right}, set by script calls and the three indicator keys) and engine_on (true unless a script called SetVehicleEngineOn(false)). A car known only from a player's report has no lights, indicators or engine_on (nil). gear (0 is reverse, 1 first, same as GetVehicleGear) is set on a client only, and only while the game has the car's gearbox awake. No rpm, no exact light state and no true neutral yet.
+ * @param netId - The car's network id.
+ */
+declare function GetVehicleState(this: void, netId: number): Record<string, any> | undefined;
+
+/**
+ * The seatbelt flag set with SetPlayerSeatbelt; false when never set.
+ * @param playerId - The player; the local player when left out.
+ */
+declare function GetPlayerSeatbelt(this: void, playerId?: number): boolean;
+
+/**
  * Distance between two points; with `useZ == false` (or nil) height is ignored.
  * @param x1 - First point.
  * @param y1 - First point.

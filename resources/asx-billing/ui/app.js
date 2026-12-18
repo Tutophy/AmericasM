@@ -11,6 +11,12 @@
   const $ = (id) => document.getElementById(id);
   const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 
+  function asList(value) {
+    if (Array.isArray(value)) return value;
+    if (value && typeof value === "object") return Object.values(value);
+    return [];
+  }
+
   function post(callback, payload) {
     const envelope = { callback: callback, reqId: reqId++, payload: payload || {} };
     if (window.parent && window.parent !== window) {
@@ -78,6 +84,7 @@
 
   function fill(id, rows, mine, empty) {
     const list = $(id);
+    rows = asList(rows);
     list.replaceChildren(...rows.map((b) => billCard(b, mine)));
     if (rows.length === 0) list.appendChild(el("div", "empty", empty));
   }
@@ -85,9 +92,10 @@
   function render() {
     const d = state.data;
     if (!d || !d.bills) return;
-    fill("topay", d.bills.toPay, true, "Nothing to pay.");
-    fill("sent", d.bills.sent, false, "You have not sent any bills.");
-    const open = d.bills.toPay.filter((b) => b.status === "unpaid").length;
+    const toPay = asList(d.bills.toPay);
+    fill("topay", toPay, true, "Nothing to pay.");
+    fill("sent", asList(d.bills.sent), false, "You have not sent any bills.");
+    const open = toPay.filter((b) => b.status === "unpaid").length;
     $("count").textContent = String(open);
     $("count").classList.toggle("hidden", open === 0);
     $("n-company-row").classList.toggle("hidden", !d.canCompany);

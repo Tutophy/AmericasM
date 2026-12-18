@@ -312,6 +312,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         false,
     ),
     cmd(
+        "streamreset",
+        "streamreset",
+        "Forget this server's saved game-file choice for the next join",
+        false,
+    ),
+    cmd(
         "voice_vol",
         "voice_vol <player id> <0.0-2.0>",
         "Set a player's voice volume",

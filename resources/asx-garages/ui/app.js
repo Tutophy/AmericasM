@@ -9,6 +9,12 @@
   const $ = (id) => document.getElementById(id);
   const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 
+  function asList(value) {
+    if (Array.isArray(value)) return value;
+    if (value && typeof value === "object") return Object.values(value);
+    return [];
+  }
+
   function post(callback, payload) {
     const envelope = { callback: callback, reqId: reqId++, payload: payload || {} };
     if (window.parent && window.parent !== window) {
@@ -67,7 +73,7 @@
     $("park-plate").textContent = d.parkable || "";
     if (d.service) {
       $("subtitle").textContent = d.out ? "Service vehicle out: " + d.out : "Service vehicles";
-      $("list").replaceChildren(...d.service.map((m) => {
+      $("list").replaceChildren(...asList(d.service).map((m) => {
         const card = el("article", "bill");
         const left = el("div");
         left.appendChild(el("div", "bill-title", m.label));
@@ -79,7 +85,8 @@
       }));
       return;
     }
-    const rows = d.impound ? d.vehicles.filter((v) => v.state === "impound") : d.vehicles;
+    const vehicles = asList(d.vehicles);
+    const rows = d.impound ? vehicles.filter((v) => v.state === "impound") : vehicles;
     $("list").replaceChildren(...rows.map((v) => {
       const card = el("article", "bill");
       const left = el("div");

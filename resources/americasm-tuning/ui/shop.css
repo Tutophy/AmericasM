@@ -1,0 +1,21 @@
+* { box-sizing: border-box; }
+body { margin: 0; color: #eef4f1; font: 16px Outfit, sans-serif; }
+form {
+  position: absolute; left: 4vw; top: 50%; transform: translateY(-50%);
+  width: min(390px, 92vw); max-height: 88vh; padding: 24px;
+  background: #101714; border: 1px solid #35443e; border-radius: 14px;
+}
+form:not([hidden]) { display: flex; flex-direction: column; }
+header, footer, label { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+strong, h2 { font-size: 12px; letter-spacing: 1.6px; color: #61df9c; }
+h1 { margin: 10px 0 2px; font-size: 32px; }
+h2 { margin: 18px 0 6px; text-transform: uppercase; }
+p, span { margin: 0; color: #abc0b6; font-size: 14px; }
+section { overflow-y: auto; padding-right: 6px; margin: 12px 0 18px; }
+label { min-height: 44px; border-bottom: 1px solid #29382f; cursor: pointer; }
+input { accent-color: #61df9c; width: 18px; height: 18px; }
+select, button { background: #24352e; color: inherit; border: 0; border-radius: 6px; font: inherit; padding: 6px 12px; cursor: pointer; }
+select { max-width: 62%; }
+#save { padding: 11px 18px; font-weight: 600; color: #092116; background: #61df9c; }
+button:disabled { opacity: .48; cursor: default; }
+button:enabled:hover, :focus-visible { outline: 2px solid #e3ffee; }

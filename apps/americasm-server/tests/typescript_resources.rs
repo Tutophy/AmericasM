@@ -150,6 +150,64 @@ fn a_script_that_does_not_compile_names_its_line_and_does_not_start() {
 }
 
 #[test]
+fn signed_restart_queues_compilation_and_keeps_the_old_vm_until_commit() {
+    use americasm_server::{Server, ServerCommand, ServerConfig};
+    use std::time::{Duration, Instant};
+
+    let dir = root("async_restart");
+    let res = dir.join("resources/shop");
+    write(&res, SHOP);
+    manager(&dir).start("shop").unwrap();
+    let signer = PlayerIdentity::generate().unwrap();
+    sign_resource_bundle(&res, "1.0.0", &signer).unwrap();
+    let mut server = Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".into(),
+        asset_http_bind: None,
+        web_panel_bind: None,
+        resources_dir: dir.join("resources"),
+        ensured_resources: vec!["shop".into()],
+        require_signed_resources: true,
+        resource_signing_pubkeys: vec![encode_ed25519_pubkey_hex(&signer.verifying_key_bytes())],
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    let price = |server: &mut Server| {
+        server.resource_manager_mut()
+            .call_export("shop", "price", vec![ScriptValue::Str("water".into())])
+            .unwrap()
+    };
+    assert_eq!(price(&mut server), ScriptValue::Int(3));
+    write(&res, &[("server/math.ts", "export function total(a: number, b: number): number { return a + b + 5; }\n")]);
+    sign_resource_bundle(&res, "1.0.0", &signer).unwrap();
+    let (reply, _) = server.execute_command(ServerCommand::Restart("shop".into()));
+    assert!(reply.contains("Queued"), "{reply}");
+    assert_eq!(price(&mut server), ScriptValue::Int(3));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while price(&mut server) != ScriptValue::Int(8) {
+        assert!(Instant::now() < deadline, "restart did not commit");
+        server.step(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let since = server.log_buffer().latest_seq();
+    write(&res, &[("server/math.ts", "export function total(a: number, b: number): number { return a + b + 9; }\n")]);
+    let (reply, _) = server.execute_command(ServerCommand::Restart("shop".into()));
+    assert!(reply.contains("Queued"), "{reply}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        server.step(Instant::now());
+        let (_, logs) = server.log_buffer().tail_since(since, 100);
+        if logs.iter().any(|entry| entry.message.contains("bundle tree")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "unsigned change was not refused");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(price(&mut server), ScriptValue::Int(8));
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn signed_typescript_is_checked_by_its_sources() {
     let dir = root("signed");
     let res = dir.join("resources/shop");

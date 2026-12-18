@@ -1074,3 +1074,29 @@ fn resource_sql_allows_indexes_and_column_changes_inside_the_namespace() {
     let too_long = long.clone() + &"y".repeat(100);
     assert!(validate_resource_sql("shop", &too_long, 0, false).is_err());
 }
+
+#[test]
+fn nui_focus_returns_to_the_earlier_holder_when_the_newer_owner_releases() {
+    use americasm_scripting::{InMemoryHostApi, ScriptHostApi};
+
+    let host = InMemoryHostApi::new();
+    host.acquire_nui_focus("selector");
+    host.acquire_nui_focus("welcome");
+    assert_eq!(host.nui_focus_owner().as_deref(), Some("welcome"));
+
+    // Closing the welcome card must not drop the selector's focus.
+    assert!(host.release_nui_focus("welcome"));
+    assert_eq!(host.nui_focus_owner().as_deref(), Some("selector"));
+
+    // A waiting holder that releases leaves the current owner alone.
+    host.acquire_nui_focus("welcome");
+    assert!(host.release_nui_focus("selector"));
+    assert_eq!(host.nui_focus_owner().as_deref(), Some("welcome"));
+
+    // Stopping the owner hands focus on as well; the last release frees it.
+    host.acquire_nui_focus("selector");
+    assert!(host.dispose_resource("selector").released_nui_focus);
+    assert_eq!(host.nui_focus_owner().as_deref(), Some("welcome"));
+    assert!(host.release_nui_focus("welcome"));
+    assert_eq!(host.nui_focus_owner(), None);
+}

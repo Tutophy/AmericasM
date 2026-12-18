@@ -17,6 +17,21 @@ pub(crate) const MAX_SOUNDS_PER_PLAYER_PER_SEC: u32 = 10;
 /// A server-originated event for one resource, dispatched once the op batch is done.
 pub(crate) type ResourceEvent = (String, ScriptEvent);
 
+fn ped_damaged_event(hit: &server_ped_damage::ServerPedHit) -> ScriptEvent {
+    ScriptEvent {
+        name: "pedDamaged".to_owned(),
+        source: None,
+        args: vec![
+            ScriptValue::Int(i64::from(hit.net_id.raw())),
+            ScriptValue::Int(i64::from(hit.attacker.raw())),
+            ScriptValue::Int(i64::from(hit.weapon_hash)),
+            ScriptValue::Float(f64::from(hit.damage)),
+            ScriptValue::Float(f64::from(hit.remaining)),
+            ScriptValue::Bool(hit.lethal),
+        ],
+    }
+}
+
 fn ped_died_event(net_id: NetEntityId, killer: PlayerId, weapon_hash: u32) -> ScriptEvent {
     ScriptEvent {
         name: "pedDied".to_owned(),
@@ -156,21 +171,7 @@ impl Server {
             return;
         };
         self.publish_server_ped(hit.net_id);
-        events.push((
-            hit.owner_resource.clone(),
-            ScriptEvent {
-                name: "pedDamaged".to_owned(),
-                source: None,
-                args: vec![
-                    ScriptValue::Int(i64::from(hit.net_id.raw())),
-                    ScriptValue::Int(i64::from(hit.attacker.raw())),
-                    ScriptValue::Int(i64::from(hit.weapon_hash)),
-                    ScriptValue::Float(f64::from(hit.damage)),
-                    ScriptValue::Float(f64::from(hit.remaining)),
-                    ScriptValue::Bool(hit.lethal),
-                ],
-            },
-        ));
+        events.push((hit.owner_resource.clone(), ped_damaged_event(&hit)));
         if hit.lethal {
             events.push((
                 hit.owner_resource,
@@ -295,5 +296,99 @@ impl Server {
         }
         window.1 += 1;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_ped_damage_reaches_only_the_owning_js_resource() {
+        use crate::resource_mgr::ResourceManager;
+        use americasm_script_lua::sandbox::LuaSandboxConfig;
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!(
+            "americasm_js_ped_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for name in ["owner", "observer"] {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("resource.toml"),
+                format!(
+                    "[resource]\nname = \"{name}\"\nversion = \"1.0.0\"\nruntime = \"js\"\n\
+                     [scripts]\nserver = [\"main.js\"]\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("main.js"),
+                r#"
+let hit = [];
+let death = [];
+AddEventHandler("pedDamaged", (id, attacker, weapon, damage, left, lethal) => {
+    hit = [id, attacker, weapon, damage, left, lethal];
+});
+AddEventHandler("pedDied", (id, killer, weapon) => {
+    death = [id, killer, weapon];
+});
+exports.register("events", () => [hit, death]);
+"#,
+            )
+            .unwrap();
+        }
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let (count, errors) = mgr.refresh();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(count, 2);
+        mgr.start("owner").unwrap();
+        mgr.start("observer").unwrap();
+        let hit = server_ped_damage::ServerPedHit {
+            net_id: NetEntityId(42),
+            owner_resource: "owner".to_owned(),
+            attacker: PlayerId(7),
+            weapon_hash: 99,
+            damage: 12.5,
+            remaining: 0.0,
+            lethal: true,
+        };
+        let death = ped_died_event(hit.net_id, hit.attacker, hit.weapon_hash);
+        mgr.dispatch_event_to_resource(&hit.owner_resource, &ped_damaged_event(&hit));
+        mgr.dispatch_event_to_resource(&hit.owner_resource, &death);
+        assert_eq!(
+            mgr.call_export("owner", "events", vec![]).unwrap(),
+            ScriptValue::Array(vec![
+                ScriptValue::Array(vec![
+                    ScriptValue::Int(42),
+                    ScriptValue::Int(7),
+                    ScriptValue::Int(99),
+                    ScriptValue::Float(12.5),
+                    ScriptValue::Float(0.0),
+                    ScriptValue::Bool(true),
+                ]),
+                ScriptValue::Array(death.args.clone())
+            ])
+        );
+        assert_eq!(
+            mgr.call_export("observer", "events", vec![]).unwrap(),
+            ScriptValue::Array(vec![ScriptValue::Array(vec![]); 2])
+        );
+        // Prove the observer has a working handler of its own.
+        mgr.dispatch_event_to_resource("observer", &death);
+        assert_eq!(
+            mgr.call_export("observer", "events", vec![]).unwrap(),
+            ScriptValue::Array(vec![
+                ScriptValue::Array(vec![]),
+                ScriptValue::Array(death.args)
+            ])
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

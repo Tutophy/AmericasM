@@ -6,6 +6,10 @@ Compare your script with the [FiveM-style example](examples/fivem-style-resource
 
 Each resource gets its own Lua 5.4 environment. Converted resources import the [`americasm-compat-fivem` adapter](../resources/americasm-compat-fivem/README.md) to provide familiar names such as `Citizen.Wait`.
 
+Use `provide 'legacy'` to satisfy a dependency on `legacy` with a replacement resource. The converter writes `provides = ["legacy"]` under `[resource]`. An installed resource with the exact name takes priority. If two replacements claim a missing name, startup reports the ambiguity. Exports still use the resource's own name.
+
+On the client, `Citizen.InvokeNative` shares the same binding and restrictions as `InvokeNative`. The chat overlay accepts local and server-sent `chat:addMessage` (plain text or a table with string `args`), `chat:addSuggestion` and `chat:removeSuggestion`. Suggestions only supply help text. Register the command separately. HTML templates and custom chat styling are unsupported.
+
 ### At a glance
 
 | FiveM | AmericasM |

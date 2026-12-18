@@ -6,7 +6,7 @@
 //! runs it on the game's script thread during the script tick. This module only turns Lua
 //! values into native argument slots and the native's results back into Lua values.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,6 +28,8 @@ pub const MAX_NATIVE_CALLS_PER_TICK: u32 = 128;
 pub const MAX_NATIVE_CREDIT_PER_TICK_US: u64 = 2_000;
 
 thread_local! {
+    /// The resource whose script is calling a native right now, on this thread.
+    static CALLING_RESOURCE: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
     /// Monotonic per-thread script-tick epoch; bumped once at the start of every client script
     /// tick by [`LuaScriptRuntime::reset_native_tick_budget`] so per-resource call/credit budgets
     /// reset cleanly without touching `sandbox.rs` or `lib.rs`.
@@ -105,6 +107,31 @@ pub struct NativeResult {
 pub type NativeHost =
     Arc<dyn Fn(u64, &[NativeArg], bool, u32) -> Result<NativeResult, String> + Send + Sync>;
 
+/// The client's setter of a game prompt's words: `(prompt, text)`. `Ok(false)` when the prompt
+/// is not one of the game's or prompts are off on this build.
+pub type PromptTextHost = Arc<dyn Fn(i64, &str) -> Result<bool, String> + Send + Sync>;
+
+/// The resource whose script is calling a native on this thread, while the call runs: the client
+/// files what the native makes (a prompt) under it, to remove it when the resource stops.
+pub fn calling_resource() -> Option<Arc<str>> {
+    CALLING_RESOURCE.with(|c| c.borrow().clone())
+}
+
+/// Puts back the previous calling resource when a native call ends, even by an error.
+struct CallingResource(Option<Arc<str>>);
+
+impl CallingResource {
+    fn enter(res: &Arc<str>) -> Self {
+        Self(CALLING_RESOURCE.with(|c| c.replace(Some(Arc::clone(res)))))
+    }
+}
+
+impl Drop for CallingResource {
+    fn drop(&mut self) {
+        CALLING_RESOURCE.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
 /// The client's native table queries: `Some(true)` when the hash has a handler, `None` while the
 /// table is not built yet.
 pub type NativeLookup = Arc<dyn Fn(u64) -> Option<bool> + Send + Sync>;
@@ -123,7 +150,7 @@ pub struct EntityHandles {
 /// Marker table key of a `PointerValue*()` argument.
 const POINTER_KEY: &str = "__americasm_native_pointer";
 /// Marker table key of an entity handle (`InvokeNativeHandle`).
-const HANDLE_KEY: &str = "__americasm_native_handle";
+pub(crate) const HANDLE_KEY: &str = "__americasm_native_handle";
 
 /// A native hash from a Lua integer (any 64-bit pattern) or a `"0x..."` string.
 pub fn native_hash(v: &Value) -> Option<u64> {
@@ -251,7 +278,12 @@ fn push_vector(lua: &Lua, out: &mut Vec<Value>, v: [f32; 3]) -> mlua::Result<()>
 
 impl LuaScriptRuntime {
     /// Installs `InvokeNative` and friends (client only) for a resource.
-    pub(crate) fn install_natives(&self, globals: &Table, lua: &Lua) -> mlua::Result<()> {
+    pub(crate) fn install_natives(
+        &self,
+        globals: &Table,
+        lua: &Lua,
+        res: &Arc<str>,
+    ) -> mlua::Result<()> {
         let budget = Arc::new(Mutex::new(NativeTickBudget {
             epoch: NATIVE_TICK_EPOCH.with(Cell::get),
             calls: 0,
@@ -267,6 +299,7 @@ impl LuaScriptRuntime {
         ] {
             let bridge = self.bridge.clone();
             let budget = Arc::clone(&budget);
+            let res = Arc::clone(res);
             globals.set(
                 name,
                 lua.create_function(move |lua, args: MultiValue| {
@@ -310,7 +343,9 @@ impl LuaScriptRuntime {
                         _ => 1,
                     };
                     let started = Instant::now();
+                    let calling = CallingResource::enter(&res);
                     let res = host(hash, &native_args, matches!(kind, RetKind::Str), return_count);
+                    drop(calling);
                     // P1-4: Never credit failed/rejected calls, and cap cumulative native credit
                     // per resource per tick to `MAX_NATIVE_CREDIT_PER_TICK_US` so hostile scripts
                     // cannot spin forever bypassing the Lua CPU watchdog.
@@ -443,6 +478,22 @@ impl LuaScriptRuntime {
                 lua.create_function(move |_, ()| Ok(bridge.lock_recover().native_count))?,
             )?;
         }
+        {
+            // The words of a game prompt (`UiPromptRegisterBegin`), any text: the game's prompt
+            // natives only take its own labels.
+            let bridge = self.bridge.clone();
+            globals.set(
+                "UiPromptSetText",
+                lua.create_function(move |_, (prompt, text): (i64, String)| {
+                    let host = bridge.lock_recover().prompt_text_host.clone().ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                            "game prompts are not available here (client only, in game)".to_owned(),
+                        )
+                    })?;
+                    host(prompt, &text).map_err(mlua::Error::RuntimeError)
+                })?,
+            )?;
+        }
         Ok(())
     }
 
@@ -450,6 +501,11 @@ impl LuaScriptRuntime {
     /// script thread. Call once at the start of every client script tick.
     pub fn reset_native_tick_budget(&self) {
         NATIVE_TICK_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+    }
+
+    /// Attaches (or clears) the client's prompt text setter behind `UiPromptSetText`.
+    pub fn set_prompt_text_host(&self, host: Option<PromptTextHost>) {
+        self.bridge.lock_recover().prompt_text_host = host;
     }
 
     /// Attaches (or clears) the client's native caller, its table lookup and the table's size.
@@ -512,6 +568,50 @@ mod tests {
     }
 
     #[test]
+    fn a_native_call_knows_its_resource_only_while_it_runs() {
+        let rt = LuaScriptRuntime::new(
+            americasm_scripting::ScriptSide::Client,
+            crate::sandbox::LuaSandboxConfig::default(),
+        );
+        rt.reset_native_tick_budget();
+        let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_ref = Arc::clone(&seen);
+        rt.set_native_host(
+            Some(Arc::new(move |_hash, _args, _want_str, _ret| {
+                seen_ref.lock().unwrap().push(calling_resource().map(|r| r.to_string()));
+                Ok(NativeResult::default())
+            })),
+            None,
+            1,
+        );
+        let lua = Lua::new();
+        rt.install_natives(&lua.globals(), &lua, &Arc::from("res-a")).expect("install");
+        lua.load("InvokeNative(0x1)").exec().expect("call");
+        assert_eq!(*seen.lock().unwrap(), vec![Some("res-a".to_owned())]);
+        assert!(calling_resource().is_none());
+    }
+
+    #[test]
+    fn prompt_text_goes_to_the_client_and_is_an_error_without_one() {
+        let rt = LuaScriptRuntime::new(
+            americasm_scripting::ScriptSide::Client,
+            crate::sandbox::LuaSandboxConfig::default(),
+        );
+        let lua = Lua::new();
+        rt.install_natives(&lua.globals(), &lua, &Arc::from("res-a")).expect("install");
+        assert!(lua.load(r#"UiPromptSetText(5, "Pick the lock")"#).exec().is_err());
+        let seen = Arc::new(Mutex::new(Vec::<(i64, String)>::new()));
+        let seen_ref = Arc::clone(&seen);
+        rt.set_prompt_text_host(Some(Arc::new(move |p, t| {
+            seen_ref.lock().unwrap().push((p, t.to_owned()));
+            Ok(true)
+        })));
+        let ok: bool = lua.load(r#"return UiPromptSetText(5, "Pick the lock")"#).eval().expect("set");
+        assert!(ok);
+        assert_eq!(*seen.lock().unwrap(), vec![(5, "Pick the lock".to_owned())]);
+    }
+
+    #[test]
     fn p1_4_invoke_native_enforces_per_tick_call_cap_and_watchdog_credit_cap() {
         let rt = LuaScriptRuntime::new(
             americasm_scripting::ScriptSide::Client,
@@ -533,7 +633,7 @@ mod tests {
         );
 
         let lua = Lua::new();
-        rt.install_natives(&lua.globals(), &lua).expect("install");
+        rt.install_natives(&lua.globals(), &lua, &Arc::from("res-a")).expect("install");
 
         // 1. Vector and Handle variants request return_count == 2; Int requests 1.
         lua.load(
@@ -598,7 +698,7 @@ mod tests {
             1,
         );
         let lua = Lua::new();
-        rt.install_natives(&lua.globals(), &lua).expect("install");
+        rt.install_natives(&lua.globals(), &lua, &Arc::from("res-a")).expect("install");
         lua.load(
             r#"
             local nan = 0 / 0

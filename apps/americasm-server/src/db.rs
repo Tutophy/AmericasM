@@ -56,7 +56,7 @@ pub const LUA_KVP_TIMEOUT: Duration = Duration::from_millis(250);
 const FLUSH_DB_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Latest schema migration version applied by [`ServerDb`].
-pub const CURRENT_SCHEMA_VERSION: i64 = 11;
+pub const CURRENT_SCHEMA_VERSION: i64 = 12;
 
 /// Default SQLite WAL database filename used by fresh V2.4+ servers.
 pub const DEFAULT_DB_FILENAME: &str = "americasm.db";
@@ -984,6 +984,7 @@ impl ServerDb {
         let mut conn = Connection::open(db_path)
             .map_err(|e| format!("failed to open SQLite DB {}: {e}", db_path.display()))?;
         configure_wal_pragmas(&conn)?;
+        backup_before_schema_upgrade(&conn, db_path)?;
         let schema_version = run_migrations(&mut conn)?;
         crate::player_blocks::ensure_player_blocks_schema(&conn)?;
         let mut synced_scripts = None;
@@ -1292,6 +1293,49 @@ fn configure_lua_conn_pragmas(conn: &Connection) -> Result<(), String> {
          PRAGMA max_page_count = {LUA_SQLITE_MAX_PAGE_COUNT};"
     ))
     .map_err(|e| format!("failed to configure isolated Lua SQLite pragmas: {e}"))
+}
+
+/// Copies the database next to itself (`<name>.before-v<new>.bak`) when this version is about to
+/// upgrade its schema, so an owner who forgot a backup can still go back. A new database, one
+/// already at the current version, or one whose copy already exists is left alone. If the copy
+/// cannot be made the server does not start, because the upgrade cannot be undone.
+fn backup_before_schema_upgrade(conn: &Connection, db_path: &Path) -> Result<Option<PathBuf>, String> {
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("failed to read the database schema version: {e}"))?;
+    if !has_table {
+        return Ok(None);
+    }
+    let current: i64 = conn
+        .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |row| row.get(0))
+        .map_err(|e| format!("failed to read the database schema version: {e}"))?;
+    if current == 0 || current >= CURRENT_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let mut name = db_path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".before-v{CURRENT_SCHEMA_VERSION}.bak"));
+    let backup = db_path.with_file_name(name);
+    if backup.exists() {
+        return Ok(None);
+    }
+    conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])
+        .map_err(|e| {
+            format!(
+                "this version upgrades the database from schema {current} to {CURRENT_SCHEMA_VERSION} and could not save a backup first to {}: {e}. Free disk space or copy the database yourself, then start again",
+                backup.display()
+            )
+        })?;
+    tracing::info!(
+        backup = %backup.display(),
+        from = current,
+        to = CURRENT_SCHEMA_VERSION,
+        "saved a copy of the database before upgrading its schema"
+    );
+    Ok(Some(backup))
 }
 
 fn run_migrations(conn: &mut Connection) -> Result<i64, String> {
@@ -1607,6 +1651,35 @@ fn run_migrations(conn: &mut Connection) -> Result<i64, String> {
         .map_err(|e| format!("migration v11 record failed: {e}"))?;
         tx.commit()
             .map_err(|e| format!("migration v11 commit failed: {e}"))?;
+    }
+
+    if current < 12 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("migration v12 begin failed: {e}"))?;
+        // 4.0 Creator settings (`AppearanceSetting::list_to_text`). Existing characters have none.
+        // Checked first, so a database whose marker was removed by hand upgrades again cleanly.
+        let has_column: bool = tx
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('characters') WHERE name = 'settings'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| format!("migration v12 column check failed: {e}"))?
+            > 0;
+        if !has_column {
+            tx.execute_batch(
+                "ALTER TABLE characters ADD COLUMN settings TEXT NOT NULL DEFAULT '';",
+            )
+            .map_err(|e| format!("migration v12 DDL failed: {e}"))?;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_unix_secs) VALUES (?1, ?2, ?3)",
+            params![12i64, "012_character_settings", now_unix_i64()],
+        )
+        .map_err(|e| format!("migration v12 record failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("migration v12 commit failed: {e}"))?;
     }
 
     Ok(CURRENT_SCHEMA_VERSION)
@@ -2335,8 +2408,8 @@ fn upsert_character_in_tx(
              hair_style, hair_color, beard_style,
              top_drawable, top_texture, pants_drawable, pants_texture,
              shoes_drawable, shoes_texture, accessories_drawable, accessories_texture,
-             updated_unix_secs, hat, glasses, undershirt, outfit
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+             updated_unix_secs, hat, glasses, undershirt, outfit, settings
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             rec.cta_id,
             i64::from(rec.locked),
@@ -2359,6 +2432,7 @@ fn upsert_character_in_tx(
             i64::from(a.glasses),
             i64::from(a.undershirt),
             i64::from(a.outfit),
+            americasm_proto::AppearanceSetting::list_to_text(&a.settings),
         ],
     )
     .map_err(|e| format!("upsert character '{}' failed: {e}", rec.cta_id))?;
@@ -2384,7 +2458,7 @@ fn load_characters(conn: &Connection) -> Result<Vec<CharacterRecord>, String> {
                     hair_style, hair_color, beard_style,
                     top_drawable, top_texture, pants_drawable, pants_texture,
                     shoes_drawable, shoes_texture, accessories_drawable, accessories_texture,
-                    hat, glasses, undershirt, outfit
+                    hat, glasses, undershirt, outfit, settings
              FROM characters",
         )
         .map_err(|e| format!("prepare load_characters failed: {e}"))?;
@@ -2415,6 +2489,11 @@ fn load_characters(conn: &Connection) -> Result<Vec<CharacterRecord>, String> {
                     glasses: row.get::<_, i64>(17)?.clamp(0, i64::from(u16::MAX)) as u16,
                     undershirt: row.get::<_, i64>(18)?.clamp(0, i64::from(u16::MAX)) as u16,
                     outfit: row.get::<_, i64>(19)?.clamp(0, i64::from(u32::MAX)) as u32,
+                    // A bad value (edited by hand) loads as no settings rather than no character.
+                    settings: americasm_proto::AppearanceSetting::list_from_text(
+                        &row.get::<_, String>(20)?,
+                    )
+                    .unwrap_or_default(),
                 },
             })
         })
@@ -2865,7 +2944,7 @@ fn exec_lua_query(
     if !stmt.readonly() {
         return Err("DbQuery rejected non-read-only SQLite statement".to_owned());
     }
-    let col_names: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+    let col_names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let mut rows = stmt
         .query(params_from_iter(bound.iter()))
         .map_err(|e| format!("SQL query error: {e}"))?;
@@ -3250,6 +3329,35 @@ mod tests {
     }
 
     #[test]
+    fn creator_settings_survive_a_restart() {
+        let path = temp_db("settings");
+        let settings = vec![
+            americasm_proto::AppearanceSetting { key: 3, value: 900 },
+            americasm_proto::AppearanceSetting { key: 257, value: 12 },
+        ];
+        let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
+        db.enqueue_upsert_character(CharacterRecord {
+            cta_id: "cta:s".to_owned(),
+            locked: true,
+            appearance: CharacterAppearance {
+                first_name: "A".to_owned(),
+                last_name: "B".to_owned(),
+                ped_model: 1,
+                settings: settings.clone(),
+                ..CharacterAppearance::default()
+            },
+        });
+        db.flush().unwrap();
+        db.shutdown().unwrap();
+        drop(db);
+        let (mut db, snap) = ServerDb::open(&path, None, None, None).unwrap();
+        assert_eq!(snap.characters[0].appearance.settings, settings);
+        db.shutdown().unwrap();
+        drop(db);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn queue_accounting_returns_to_zero_after_a_burst() {
         let path = temp_db("accounting");
         let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
@@ -3304,12 +3412,12 @@ mod tests {
         // A database from before the marker (schema v10) has had its import already.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE server_meta; DELETE FROM schema_migrations WHERE version = 11;",
+            "DROP TABLE server_meta; DELETE FROM schema_migrations WHERE version >= 11;",
         )
         .unwrap();
         drop(conn);
         let (mut db, snap) = ServerDb::open(&path, None, None, Some(&bans_json)).unwrap();
-        assert_eq!(snap.schema_version, 11);
+        assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(
             snap.imported_legacy_bans, 0,
             "upgraded v10 database does not re-import"
@@ -3715,7 +3823,7 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         let (mut db, snap) = ServerDb::open(&tmp, None, None, None).expect("open v5 db");
         assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 11);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 12);
 
         let handle = db.handle();
         assert!(
@@ -4027,5 +4135,44 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
             .expect("query foreign_keys after error");
         assert_eq!(fk_after_err, 1);
+    }
+}
+
+#[cfg(test)]
+mod backup_before_upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn an_older_database_is_copied_once_before_its_schema_upgrade() {
+        let dir = std::env::temp_dir().join(format!("am-dbbak-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("americasm.db");
+        let conn = Connection::open(&db).unwrap();
+
+        // A new database has nothing to save.
+        assert_eq!(backup_before_schema_upgrade(&conn, &db).unwrap(), None);
+
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_unix_secs INTEGER NOT NULL);
+             INSERT INTO schema_migrations VALUES (11, 'old', 0);
+             CREATE TABLE keep (v TEXT); INSERT INTO keep VALUES ('player data');",
+        )
+        .unwrap();
+        let backup = backup_before_schema_upgrade(&conn, &db).unwrap().expect("a copy");
+        let copy = Connection::open(&backup).unwrap();
+        let v: String = copy.query_row("SELECT v FROM keep", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, "player data");
+        drop(copy);
+        // The copy is made once; a second start does not overwrite it.
+        assert_eq!(backup_before_schema_upgrade(&conn, &db).unwrap(), None);
+
+        // A database already at the current version is left alone.
+        fs::remove_file(&backup).unwrap();
+        conn.execute("INSERT INTO schema_migrations VALUES (?1, 'new', 0)", [CURRENT_SCHEMA_VERSION])
+            .unwrap();
+        assert_eq!(backup_before_schema_upgrade(&conn, &db).unwrap(), None);
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -11,6 +11,12 @@
   const waiting = {};
   const $ = (id) => document.getElementById(id);
 
+  function asList(value) {
+    if (Array.isArray(value)) return value;
+    if (value && typeof value === "object") return Object.values(value);
+    return [];
+  }
+
   function post(callback, payload) {
     const envelope = { callback: callback, reqId: reqId++, payload: payload || {} };
     if (window.parent && window.parent !== window) {
@@ -95,13 +101,16 @@
 
   function renderPerson(res) {
     const p = res.person;
+    const warrants = asList(res.warrants);
+    const vehicles = asList(res.vehicles);
+    const reports = asList(res.reports);
     const view = $("view-person");
     const head = el("div", "inline");
     const name = el("div");
     name.appendChild(el("div", "person-name", p.name));
     name.appendChild(el("div", "row-sub", p.citizenid + " · born " + p.dob));
     head.appendChild(name);
-    head.appendChild(warrantsPill(res.warrants.length));
+    head.appendChild(warrantsPill(warrants.length));
     const facts = el("div", "facts");
     [["Job", p.job], ["Height", p.height + " cm"], ["Phone", p.phone || "None"]].forEach(([k, v]) => {
       const f = el("div", "fact");
@@ -117,8 +126,8 @@
     }
 
     parts.push(el("h2", "section-title", "Warrants"));
-    if (res.warrants.length === 0) parts.push(el("div", "empty", "No active warrants."));
-    res.warrants.forEach((w) => parts.push(row(w.reason, "Issued " + day(w.created_at),
+    if (warrants.length === 0) parts.push(el("div", "empty", "No active warrants."));
+    warrants.forEach((w) => parts.push(row(w.reason, "Issued " + day(w.created_at),
       button("Clear", "ghost-btn", () => ask("clear", [w.id], (r) => { toast(r.ok ? "Warrant cleared" : r.error, r.ok); if (r.ok) openPerson(p.citizenid); })))));
     const add = el("div", "inline");
     const field = el("label", "field");
@@ -135,12 +144,12 @@
     parts.push(add);
 
     parts.push(el("h2", "section-title", "Vehicles"));
-    if (res.vehicles.length === 0) parts.push(el("div", "empty", "No registered vehicles."));
-    res.vehicles.forEach((v) => parts.push(row(v.plate, v.model, pill(v.state))));
+    if (vehicles.length === 0) parts.push(el("div", "empty", "No registered vehicles."));
+    vehicles.forEach((v) => parts.push(row(v.plate, v.model, pill(v.state))));
 
     parts.push(el("h2", "section-title", "Reports"));
-    if (res.reports.length === 0) parts.push(el("div", "empty", "No reports."));
-    res.reports.forEach((r) => parts.push(row(r.title, day(r.created_at), null, () => openReport(r.id))));
+    if (reports.length === 0) parts.push(el("div", "empty", "No reports."));
+    reports.forEach((r) => parts.push(row(r.title, day(r.created_at), null, () => openReport(r.id))));
 
     parts.push(button("New report about " + p.name, "ghost-btn wide", () => {
       $("w-subject").value = p.citizenid;
@@ -166,8 +175,9 @@
     const list = $("reports");
     ask("reports", [], (res) => {
       if (!res.ok) return empty(list, res.error);
-      if (res.reports.length === 0) return empty(list, "No reports yet.");
-      list.replaceChildren(...res.reports.map((r) =>
+      const reports = asList(res.reports);
+      if (reports.length === 0) return empty(list, "No reports yet.");
+      list.replaceChildren(...reports.map((r) =>
         row(r.title, [day(r.at), r.author && "by " + r.author, r.subject && "about " + r.subject].filter(Boolean).join(" · "), null, () => openReport(r.id))));
     });
   }
@@ -201,8 +211,9 @@
       const list = $("people");
       ask("search", [$("people-q").value], (res) => {
         if (!res.ok) return empty(list, res.error);
-        if (res.people.length === 0) return empty(list, "Nobody found.");
-        list.replaceChildren(...res.people.map((p) => row(p.name, p.citizenid + " · " + p.job, warrantsPill(p.warrants), () => openPerson(p.citizenid))));
+        const people = asList(res.people);
+        if (people.length === 0) return empty(list, "Nobody found.");
+        list.replaceChildren(...people.map((p) => row(p.name, p.citizenid + " · " + p.job, warrantsPill(p.warrants), () => openPerson(p.citizenid))));
       });
     });
     $("plate-form").addEventListener("submit", (e) => {

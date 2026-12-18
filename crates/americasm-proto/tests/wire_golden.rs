@@ -92,6 +92,7 @@ fn appearance() -> CharacterAppearance {
         glasses: 0,
         undershirt: 0,
         outfit: 0,
+        settings: Vec::new(),
     }
 }
 

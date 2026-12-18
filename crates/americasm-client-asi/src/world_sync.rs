@@ -11,10 +11,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod deform;
 pub(crate) mod local_state;
 pub(crate) mod remote_ped;
 pub(crate) mod server_ped_bodies;
 pub(crate) mod sp_suppression;
+mod task_anim;
 pub(crate) mod vehicle_seats;
 
 pub use self::local_state::{
@@ -628,6 +630,8 @@ pub struct ParsedAppearance {
     pub body_shoulder: Option<f32>,
     /// A game character's outfit hash (see `CharacterAppearance::outfit`), 0 = its default.
     pub outfit: u32,
+    /// 4.0 Creator settings (see `CharacterAppearance::settings`), from the bag's `"set"`.
+    pub settings: Vec<americasm_proto::AppearanceSetting>,
 }
 
 /// Converts a [`ParsedAppearance`] (from Character Creator preview or synced `character:appearance`
@@ -784,6 +788,7 @@ pub fn parsed_appearance_to_wardrobe_request(
             muscle,
             hip: app.body_hip,
             shoulder: app.body_shoulder,
+            parts: crate::metaped_wardrobe::body_parts(app.ped_model, &app.settings),
         },
         player_head: crate::metaped_wardrobe::is_player_base_model(app.ped_model),
     }
@@ -862,6 +867,9 @@ pub fn parse_appearance_state_bag_json(json: &str) -> Option<ParsedAppearance> {
     }
     if let Some(v) = extract_json_u64(trimmed, "outfit") {
         out.outfit = u32::try_from(v).unwrap_or(0);
+    }
+    if let Some(text) = extract_json_string(trimmed, "set") {
+        out.settings = americasm_proto::AppearanceSetting::list_from_text(&text).unwrap_or_default();
     }
 
     found_any.then_some(out)
@@ -2030,6 +2038,12 @@ struct RemoteAvatar {
     pvp_applied: Option<(bool, bool)>,
     /// Since when the engine here has had this copy dead while the server has the player alive.
     dead_here_since: Option<Instant>,
+    /// Last server health successfully applied to this copy, reset on death or replacement.
+    applied_health: Option<f32>,
+    /// Since when the player's knocked-down bit has been on (a short ragdoll here).
+    knocked_since: Option<Instant>,
+    /// Last reload-bit edge played here.
+    reloading: bool,
 }
 
 impl RemoteAvatar {
@@ -3243,6 +3257,13 @@ struct RemoteVehicle {
     last_rot_quat: [f32; 4],
     interp: VehicleInterpBuffer,
     last_flags: u16,
+    /// The driver's engine bit went off and this copy's engine was switched off.
+    engine_off: bool,
+    /// This copy's indicator and brake-light keys are locked to the driver's (released when the
+    /// local player drives it).
+    light_keys_locked: bool,
+    /// When the wheels were last rolled.
+    wheels_at: Option<Instant>,
     /// Front wheels seen turned once (logged once per car).
     steer_seen: bool,
     inputs: crate::vehicle_inputs::RemoteInputs,
@@ -3418,6 +3439,20 @@ pub fn local_routing_bucket(
     }
 }
 
+/// A parked car the server gave `local_player_id` within reading range of `local_pos`: nobody
+/// in the driver seat, so its owner describes it (look, condition).
+fn is_owned_parked_nearby(
+    st: &VehicleState,
+    local_player_id: Option<PlayerId>,
+    local_pos: [f32; 3],
+) -> bool {
+    local_player_id.is_some_and(|pid| st.owner == pid)
+        && st.seat_occupants.iter().all(|&(seat, _)| seat != 0)
+        && dist_sq_3d(st.pos, local_pos)
+            <= crate::vehicle_condition::OWNED_READ_RADIUS_M
+                * crate::vehicle_condition::OWNED_READ_RADIUS_M
+}
+
 /// Selects a farthest unoccupied non-local remote vehicle to evict when at `MAX_REMOTE_VEHICLES`
 /// so approaching occupied vehicles are never blocked by distant parked cars (S08).
 #[allow(clippy::too_many_arguments)]
@@ -3474,10 +3509,26 @@ pub struct StandaloneWorldSync {
     condition_owned_synced: HashSet<NetEntityId>,
     /// Condition put on each copy of another player's car.
     condition_copies: HashMap<NetEntityId, crate::vehicle_condition::CopyCondition>,
+    /// Dents the local driver last sent (see [`Self::sync_vehicle_deform`]).
+    deform_sent: HashMap<NetEntityId, deform::DeformSent>,
+    /// Dents written into each copy of another player's car.
+    deform_copies: HashMap<NetEntityId, deform::DeformCopy>,
+    /// Broken map props (see [`Self::sync_world_props`]).
+    prop_sync: crate::prop_sync::PropSync,
+    /// Facet revision last read for props, and the prop keys already handed to `prop_sync`.
+    prop_rev: Option<u32>,
+    prop_known: HashSet<u64>,
     condition_epoch: Option<Instant>,
     /// Car look sync: when each car's look is next checked, and the copy it was planned for.
     look_next_check: HashMap<NetEntityId, (u64, u32)>,
     look_tracker: VehicleAppearanceSyncTracker,
+    /// Car radio sync for the car the local player sits in (issue #163).
+    radio: crate::vehicle_radio::RadioSync,
+    /// Car radio sync for the cars near the player: the radio put on each copy.
+    radio_copies: HashMap<NetEntityId, crate::vehicle_radio::CopyRadio>,
+    radio_copies_next_ms: u64,
+    /// The player's own car, while the client plays the server's station from it.
+    radio_own_from_car: Option<NetEntityId>,
     /// Explosions seen here lately (ours reported, others' shown).
     explosions_seen: americasm_proto::explosion_sync::SeenExplosions,
     /// Explosions other players saw, to show next frame.
@@ -3513,6 +3564,8 @@ pub struct StandaloneWorldSync {
     /// New remote cars are held because the game's new-vehicle table is filling (v10.16).
     new_veh_table_holding: bool,
     pending_local_swap: Option<PendingLocalModelSwap>,
+    /// See [`Self::hold_local_model_swaps`].
+    local_swaps_held: bool,
     stale_local_reqs: Vec<PedModelRequestBuf>,
     last_local_swap_at: Option<Instant>,
     /// Since when the local model swap waits for the game's ped job queue to drain.
@@ -3536,6 +3589,7 @@ pub struct StandaloneWorldSync {
     /// building with the player seated in it.
     own_veh_place: Option<OwnVehPlace>,
     emotes: RemoteEmoteTracker,
+    task_anims: task_anim::TaskAnimations,
     applied_appearances: HashMap<PlayerId, String>,
     local_appearance_ped_ptr: usize,
     wardrobe_mgr: crate::metaped_wardrobe::MetaPedWardrobeManager,
@@ -4023,6 +4077,148 @@ impl StandaloneWorldSync {
             }
             copy.applied(want, &ops);
         }
+        unsafe { self.sync_vehicle_deform(base, cv, reading, remote_vehicles, transport, now_ms) };
+    }
+
+    /// Broken map props (`world.prop` facet, `V4_FACETS`): a break seen here is sent, and every
+    /// break the server keeps for our routing bucket is put on the prop whenever it streams in.
+    /// A bucket or session change forgets the old bucket's breaks.
+    ///
+    /// # Safety
+    /// Main script thread only, while `base`/`w3d` describe the running game.
+    pub unsafe fn sync_world_props(
+        &mut self,
+        base: usize,
+        w3d: &ResolvedWorld3dSync,
+        transport: &mut americasm_proto::ClientTransport,
+        now: Instant,
+    ) {
+        use americasm_proto::facet::{
+            FACET_WORLD_PROP, FacetDelta, FacetTarget, decode_prop, encode_prop, prop_key,
+        };
+        if !transport
+            .negotiated_lmp3_caps()
+            .contains(americasm_proto::lmp3::Lmp3Capabilities::V4_FACETS)
+        {
+            return;
+        }
+        let rev = transport.facets_rev();
+        if self.prop_rev != Some(rev) {
+            self.prop_rev = Some(rev);
+            let values = transport.world_facets(FACET_WORLD_PROP);
+            if self
+                .prop_known
+                .iter()
+                .any(|k| !values.iter().any(|(key, _)| key == k))
+            {
+                self.prop_sync = Default::default();
+                self.prop_known.clear();
+            }
+            for (key, bytes) in values {
+                if self.prop_known.insert(key)
+                    && let Some((model, pos)) = decode_prop(bytes)
+                {
+                    self.prop_sync.queue_remote(model, pos, now);
+                }
+            }
+        }
+        let deltas: Vec<FacetDelta> = unsafe { self.prop_sync.tick(base, w3d, now) }
+            .into_iter()
+            .filter(|d| d.new_bits & WORLD_OBJ_FLAG_BROKEN != 0)
+            .map(|d| FacetDelta {
+                target: FacetTarget::World(prop_key(d.model_hash, d.origin_pos)),
+                facet: FACET_WORLD_PROP,
+                sub: 0,
+                epoch: 0,
+                seq: 0,
+                payload: encode_prop(d.model_hash, d.origin_pos),
+            })
+            .collect();
+        let _ = transport.send_facets(deltas);
+    }
+
+    /// Dent sync (`veh.deform` facet, `V4_FACETS`): the car we drive sends the dent blocks that moved;
+    /// every copy of another player's car gets the server's dents, and again whenever the engine
+    /// changes them under us.
+    ///
+    /// # Safety
+    /// Main script thread only, while `base`/`cv` describe the running game.
+    unsafe fn sync_vehicle_deform(
+        &mut self,
+        base: usize,
+        cv: &ResolvedCombatVehicleSync,
+        driven: Option<(NetEntityId, usize)>,
+        remote_vehicles: &[(NetEntityId, VehicleState)],
+        transport: &mut americasm_proto::ClientTransport,
+        now_ms: u64,
+    ) {
+        if !transport
+            .negotiated_lmp3_caps()
+            .contains(americasm_proto::lmp3::Lmp3Capabilities::V4_FACETS)
+        {
+            return;
+        }
+        use americasm_proto::facet::{FACET_VEH_DEFORM, FacetTarget};
+        use americasm_proto::vehicle_deform::assemble;
+        self.deform_sent
+            .retain(|id, _| driven.is_some_and(|(d, _)| d == *id));
+        if let Some((id, ptr)) = driven {
+            let st = self.deform_sent.entry(id).or_insert_with(|| {
+                deform::DeformSent::seeded(&assemble(
+                    transport.facet_subs(FacetTarget::Entity(id), FACET_VEH_DEFORM),
+                ))
+            });
+            if now_ms >= st.next_ms {
+                st.next_ms = now_ms + deform::SEND_EVERY_MS;
+                let key = unsafe { deform::cage_key(base, cv, ptr) };
+                let now = match key {
+                    // No cage: never dented or repaired.
+                    Some((0, _)) if key != st.key || st.pending => Some(Vec::new()),
+                    Some(_) if key != st.key || st.pending => unsafe {
+                        deform::read_offsets(base, cv, ptr)
+                    },
+                    _ => None,
+                };
+                if let Some(now) = now {
+                    st.key = key;
+                    let (deltas, more) = deform::plan_send(id, &mut st.sent, &now);
+                    st.pending = more;
+                    let _ = transport.send_facets(deltas);
+                }
+            }
+        }
+
+        self.deform_copies
+            .retain(|id, _| self.vehicles.contains_key(id));
+        for (id, _) in remote_vehicles {
+            if driven.is_some_and(|(d, _)| d == *id) {
+                continue;
+            }
+            let target = FacetTarget::Entity(*id);
+            let (Some(rv), Some(rev)) = (
+                self.vehicles.get(id),
+                transport.facet_rev(target, FACET_VEH_DEFORM),
+            ) else {
+                continue;
+            };
+            let copy = self.deform_copies.entry(*id).or_default();
+            let mut due = copy.veh_ptr != rv.veh_ptr || copy.rev != rev;
+            if !due && now_ms >= copy.next_ms {
+                copy.next_ms = now_ms + deform::RECHECK_MS;
+                let key = unsafe { deform::cage_key(base, cv, rv.veh_ptr) };
+                due = key.is_some() && key != copy.key;
+            }
+            if due {
+                let want = assemble(transport.facet_subs(target, FACET_VEH_DEFORM));
+                // A copy that cannot take the dents (no cage, other size) keeps its current key,
+                // so it is retried only when the engine changes it, not every second.
+                copy.key = unsafe { deform::write_offsets(base, cv, rv.veh_ptr, &want) }
+                    .or_else(|| unsafe { deform::cage_key(base, cv, rv.veh_ptr) });
+                copy.veh_ptr = rv.veh_ptr;
+                copy.rev = rev;
+                copy.next_ms = now_ms + deform::RECHECK_MS;
+            }
+        }
     }
 
     /// Car look sync (issue #112): the car we drive, or own parked nearby, publishes its variant
@@ -4060,11 +4256,7 @@ impl StandaloneWorldSync {
             ours.push((local_veh_net_id, ptr));
         }
         for (id, st) in remote_vehicles {
-            if local_player_id.is_some_and(|pid| st.owner == pid)
-                && st.seat_occupants.iter().all(|&(seat, _)| seat != 0)
-                && dist_sq_3d(st.pos, local_pos)
-                    <= crate::vehicle_condition::OWNED_READ_RADIUS_M
-                        * crate::vehicle_condition::OWNED_READ_RADIUS_M
+            if is_owned_parked_nearby(st, local_player_id, local_pos)
                 && !ours.iter().any(|&(oid, _)| oid == *id)
                 && let Some(rv) = self.vehicles.get(id)
             {
@@ -4090,14 +4282,19 @@ impl StandaloneWorldSync {
                 Some(BagValue::Bytes(b)) => Some(b.as_slice()),
                 _ => None,
             };
-            if look::decode_look(existing.unwrap_or_default()).is_some() {
+            // A client script tuned a car of ours (driven, or parked and owned nearby): its new
+            // look is shared again, so others and late joiners see it without anyone driving it.
+            // SAFETY: live car of ours, on the script thread.
+            let tuned =
+                unsafe { entity_ptr_to_native_guid(base, cv, ptr) }.is_some_and(look::take_tuned);
+            if !tuned && look::decode_look(existing.unwrap_or_default()).is_some() {
                 // Already described: our car is a copy like any other below.
                 continue;
             }
             let Some(read) = (unsafe { read_vehicle_appearance_state(base, cv, ptr) }) else {
                 continue;
             };
-            if look::should_publish(existing, &read) {
+            if look::should_publish(existing, &read, tuned) {
                 let bytes = look::encode_look(&read);
                 if transport
                     .set_state_bag(
@@ -4188,6 +4385,167 @@ impl StandaloneWorldSync {
                     diff.items_to_remove.len()
                 ),
             );
+        }
+    }
+
+    /// Car radio sync (issue #163): the driver shares the car radio as the `entity:radio` state
+    /// bag; everyone else in the car, and a new driver at first, puts it on their copy.
+    ///
+    /// # Safety
+    /// Main script thread only, while `title` is valid and `local_veh_ptr` is live or `None`.
+    pub unsafe fn sync_vehicle_radio(
+        &mut self,
+        title: DiscoveredTitle,
+        local_veh_ptr: Option<usize>,
+        local_drives: bool,
+        local_veh_net_id: NetEntityId,
+        transport: &mut americasm_proto::ClientTransport,
+        now: Instant,
+    ) {
+        use crate::vehicle_radio::{self as radio, RadioAction, RadioState, RadioTick};
+
+        if !radio::enabled() {
+            return;
+        }
+        let now_ms = self.sync_ms(now);
+        let base = title.base;
+        let cv = &title.combat_veh_sync;
+        let car = local_veh_ptr
+            .filter(|&ptr| ptr != 0 && local_veh_net_id.is_valid())
+            .and_then(|ptr| Some((ptr, read_u32_safe(ptr + ENTITY_HANDLE_OFF)?)));
+        // Cars near the player: their shared radio on our copy, so it is heard around them.
+        if now_ms >= self.radio_copies_next_ms {
+            self.radio_copies_next_ms = now_ms + radio::COPY_CHECK_MS;
+            let mine = car.map(|_| local_veh_net_id);
+            self.radio_copies.retain(|id, _| self.vehicles.contains_key(id) && Some(*id) != mine);
+            let ids: Vec<NetEntityId> = self.vehicles.keys().copied().collect();
+            // Cars the client plays the server's own station from.
+            let mut from_car: Vec<u32> = self.radio_own_from_car.iter().map(|id| id.raw()).collect();
+            for id in ids {
+                if Some(id) == mine {
+                    continue;
+                }
+                let Some(want) = transport
+                    .get_state_bag(BagTarget::Entity(id), radio::RADIO_BAG_KEY)
+                    .and_then(RadioState::from_bag)
+                else {
+                    continue;
+                };
+                // Our applies keep a nearby copy's game radio off for that station.
+                if radio::plays_station_from_car(want, None) {
+                    from_car.push(id.raw());
+                }
+                let Some(rv) = self.vehicles.get(&id) else {
+                    continue;
+                };
+                let (ptr, handle) = (rv.veh_ptr, rv.handle);
+                if !is_valid_vehicle_entity(ptr, handle, rv.vtable) {
+                    continue;
+                }
+                let prev = self.radio_copies.get(&id).copied();
+                if prev.is_some_and(|p| p.handle == handle && p.state == want && now_ms < p.next_ms)
+                {
+                    continue;
+                }
+                let Some(guid) = (unsafe { entity_ptr_to_native_guid(base, cv, ptr) }) else {
+                    continue;
+                };
+                let heard = unsafe { radio::read(guid) };
+                let (rec, attempt) = radio::plan_copy(prev, handle, want, heard, now_ms);
+                self.radio_copies.insert(id, rec);
+                if let Some(attempt) = attempt {
+                    let calls = unsafe { radio::apply(guid, want, attempt) };
+                    crate::diag_log::log(
+                        "veh_radio_nearby",
+                        &format!(
+                            "vid={} want={} heard={} attempt={attempt} calls={calls}",
+                            id.raw(),
+                            radio::describe(Some(want)),
+                            radio::describe(heard)
+                        ),
+                    );
+                }
+            }
+            crate::custom_radio::play_from_cars(&from_car);
+        }
+        if car.is_none() {
+            self.radio_own_from_car = None;
+        }
+        if !self.radio.due(
+            now_ms,
+            car.map(|(_, h)| (local_veh_net_id, h)),
+            local_drives,
+        ) {
+            return;
+        }
+        let guid = car.and_then(|(ptr, _)| unsafe { entity_ptr_to_native_guid(base, cv, ptr) });
+        let shared = match transport
+            .get_state_bag(BagTarget::Entity(local_veh_net_id), radio::RADIO_BAG_KEY)
+        {
+            Some(value) if car.is_some() => RadioState::from_bag(value),
+            _ => None,
+        };
+        let heard = guid.and_then(|g| unsafe { radio::read(g) });
+        // Our car's game radio cannot play the server's station unless picked on our wheel.
+        self.radio_own_from_car = shared
+            .filter(|&s| guid.is_some() && radio::plays_station_from_car(s, heard))
+            .map(|_| local_veh_net_id);
+        let action = self.radio.step(RadioTick {
+            now_ms,
+            car: car
+                .filter(|_| guid.is_some())
+                .map(|(_, h)| (local_veh_net_id, h)),
+            drives: local_drives,
+            shared,
+            heard,
+        });
+        let (Some(action), Some(guid)) = (action, guid) else {
+            return;
+        };
+        let vid = local_veh_net_id.raw();
+        match action {
+            RadioAction::Publish(state) => {
+                let sent = transport
+                    .set_state_bag(
+                        BagTarget::Entity(local_veh_net_id),
+                        radio::RADIO_BAG_KEY,
+                        state.to_bag(),
+                        true,
+                    )
+                    .is_ok();
+                crate::diag_log::log(
+                    "veh_radio_publish",
+                    &format!(
+                        "vid={vid} state={} sent={sent}",
+                        radio::describe(Some(state))
+                    ),
+                );
+            }
+            RadioAction::Apply { state, attempt } => {
+                let calls = unsafe { radio::apply(guid, state, attempt) };
+                crate::diag_log::log(
+                    "veh_radio_apply",
+                    &format!(
+                        "vid={vid} drives={local_drives} want={} heard={} attempt={attempt} calls={calls}",
+                        radio::describe(Some(state)),
+                        radio::describe(heard)
+                    ),
+                );
+            }
+            RadioAction::ReleaseOverride => {
+                let ok = unsafe { radio::release_override(guid) };
+                crate::diag_log::log("veh_radio_release", &format!("vid={vid} ok={ok}"));
+            }
+            RadioAction::GiveUp(state) => {
+                crate::diag_log::log(
+                    "veh_radio_give_up",
+                    &format!(
+                        "vid={vid} drives={local_drives} want={} heard={}",
+                        radio::describe(Some(state)),
+                        radio::describe(heard)
+                    ),
+                );
+            }
         }
     }
 
@@ -4593,10 +4951,13 @@ impl StandaloneWorldSync {
     /// Queues an inbound or local [`AnimSync`] emote update to apply on the main script tick thread.
     /// Flags of the emote `player` is playing, if any.
     pub fn active_emote_flags(&self, player: PlayerId) -> Option<u32> {
-        self.emotes.active_flags(player)
+        self.task_anims
+            .flags(player)
+            .or_else(|| self.emotes.active_flags(player))
     }
 
     pub fn queue_anim_sync(&mut self, anim: AnimSync) {
+        self.task_anims.interrupt(anim.player_id);
         self.emotes.queue_anim_sync(anim);
     }
 
@@ -4605,10 +4966,12 @@ impl StandaloneWorldSync {
     // the script thread before any replacement clips, even if the
     // bounded play queue fills up in the meantime.
     pub(crate) fn interrupt_emote(&mut self, player_id: PlayerId) {
+        self.task_anims.interrupt(player_id);
         self.emotes.interrupt_emote(player_id);
     }
 
     pub(crate) fn clear_ped_emotes(&mut self, player_id: PlayerId) {
+        self.task_anims.forget(player_id);
         self.emotes.clear_ped_emotes(player_id);
     }
 
@@ -4906,6 +5269,16 @@ impl StandaloneWorldSync {
         });
     }
 
+    /// Holds (or lets go of) the last step of local swaps: the model still loads meanwhile.
+    pub fn hold_local_model_swaps(&mut self, held: bool) {
+        self.local_swaps_held = held;
+    }
+
+    /// Whether a local swap is queued or under way.
+    pub fn has_pending_local_model_swap(&self) -> bool {
+        self.pending_local_swap.is_some()
+    }
+
     /// The model the local player became last and the outfit hash it wears (`(0, 0)` before the
     /// first swap).
     pub fn local_outfit(&self) -> (u64, u32) {
@@ -5077,7 +5450,8 @@ impl StandaloneWorldSync {
                 seat_try_some: av.seat_try.is_some(),
                 exit_retry_some: av.exit_retry.is_some(),
                 seat_fence_holds: self.seat_fence.holds(body),
-                emote_active: self.emotes.contains_active(pid),
+                emote_active: self.emotes.contains_active(pid)
+                    || self.task_anims.remote_playing(pid),
                 height_jumping: av.height.is_jumping(),
                 loco_active_move_task: av.loco.active_move_task,
                 loco_gait_idle: av.loco.last_gait == crate::locomotion::GaitTier::Idle,
@@ -5257,6 +5631,15 @@ impl StandaloneWorldSync {
             } else {
                 self.pending_local_swap = Some(swap);
             }
+            return false;
+        }
+
+        // Step 2b: Wait while swaps are held (the story's boot intro is still running). The wait
+        // does not count against the timeouts below, so a player who sits in a car meanwhile
+        // still gets the swap once on foot.
+        if self.local_swaps_held {
+            swap.started = now;
+            self.pending_local_swap = Some(swap);
             return false;
         }
 
@@ -5573,6 +5956,7 @@ impl StandaloneWorldSync {
                 pvp_enabled,
                 remote_players,
                 player_history,
+                state_bags,
                 now,
             );
             self.try_redirect_local_passenger_boarding(
@@ -5773,8 +6157,6 @@ impl StandaloneWorldSync {
             |pid| Some(pid) == local_player_id || avatars.contains_key(&pid),
             |pid| remote_players.iter().any(|(rpid, _)| *rpid == pid),
         );
-        // Start emote clips whose set streamed in; keep playing ones updated.
-        unsafe { crate::emote_clip::tick(Instant::now()) };
 
         // 7. Reconcile replicated `WorldProp` and `ServerPed` entries strictly for the local
         //    player's authoritative routing bucket so zero solid cross-world ghost props leak (S10).
@@ -6648,6 +7030,7 @@ impl StandaloneWorldSync {
         self.pending_remote_shots.clear();
         self.remote_shot_counts.clear();
         self.emotes.clear();
+        self.task_anims = task_anim::TaskAnimations::default();
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
         self.wardrobe_mgr.clear();
@@ -7086,6 +7469,10 @@ impl StandaloneWorldSync {
         cv: &ResolvedCombatVehicleSync,
         rv: &RemoteVehicle,
     ) {
+        // The car condition reader keeps reading the car we drove for a moment after we get
+        // out. Once the car is destroyed its memory can still show the old handle, so stop
+        // that read here or it calls a native on a freed car.
+        forget_driven_condition_read(&mut self.condition_last_driven, rv.veh_ptr);
         let parked = self.seat_fence.park_if_held(DeferredDestroy {
             kind: DeferredKind::Vehicle,
             ptr: rv.veh_ptr,
@@ -7206,6 +7593,7 @@ impl StandaloneWorldSync {
         self.pending_remote_shots.clear();
         self.remote_shot_counts.clear();
         self.emotes.clear();
+        self.task_anims = task_anim::TaskAnimations::default();
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
         self.wardrobe_mgr.clear();
@@ -7391,7 +7779,8 @@ impl StandaloneWorldSync {
 
         let world_gate = PassengerRedirectWorldGate {
             creator_lit: self.env.creator_lit,
-            pending_local_swap: self.pending_local_swap.is_some(),
+            // A swap held for the story's boot intro waits on foot anyway (step 3 above).
+            pending_local_swap: self.pending_local_swap.is_some() && !self.local_swaps_held,
             own_veh_place: self.own_veh_place.is_some(),
             game_paused: crate::overlay_d3d12::is_game_paused(),
         };
@@ -7464,7 +7853,7 @@ impl StandaloneWorldSync {
         ext: &ResolvedExtendedSync,
         cv: &ResolvedCombatVehicleSync,
         w3d: &ResolvedWorld3dSync,
-        _local_ped: usize,
+        local_ped: usize,
         local_pos: [f32; 3],
         local_seat: Option<(usize, i8)>,
         local_snap: LocalVehicleSnapshot,
@@ -7472,6 +7861,7 @@ impl StandaloneWorldSync {
         pvp_enabled: bool,
         remote_players: &[(PlayerId, PlayerState)],
         player_history: &BTreeMap<PlayerId, americasm_proto::RemotePlayer>,
+        state_bags: &StateBagStore,
         now: Instant,
     ) {
         let local_veh_ptr = local_seat.map(|(veh, _)| veh);
@@ -7619,6 +8009,9 @@ impl StandaloneWorldSync {
                             downed: false,
                             pvp_applied: None,
                             dead_here_since: None,
+                            applied_health: None,
+                            knocked_since: None,
+                            reloading: false,
                         },
                     );
                     crate::diag_log::log(
@@ -7891,6 +8284,18 @@ impl StandaloneWorldSync {
                     &format!("player={} ok={ok}", pid.raw()),
                 );
             }
+            // SAFETY: this tick validated or spawned the avatar above. Leave recovery to #161.
+            unsafe {
+                crate::player_vitals::apply(
+                    base,
+                    cv,
+                    av.ped_ptr,
+                    state_bags,
+                    pid,
+                    is_dead || dead_here || av.ped_ptr == local_ped,
+                    &mut av.applied_health,
+                );
+            }
             if av.downed && desired_seat.is_none() {
                 av.loco.reset_after_snap();
                 av.height = PedHeightFollow::default();
@@ -7904,6 +8309,30 @@ impl StandaloneWorldSync {
                 av.last_update = now;
                 continue;
             }
+            // Knocked over (a hit, a fall, a car bump) on the player's screen: the same short
+            // ragdoll here, held still until the player gets up.
+            use crate::ped_action_bits::{KNOCKED_RAGDOLL_MS, Knock, knock_step};
+            let knocked = st.flags & player_flags::KNOCKED_DOWN != 0 && desired_seat.is_none();
+            let renew = (self.tick_counter.wrapping_add(u64::from(pid.raw()))).is_multiple_of(30);
+            let knock = knock_step(&mut av.knocked_since, knocked, renew, now);
+            if knock != Knock::None {
+                if knock == Knock::Ragdoll {
+                    let ms = KNOCKED_RAGDOLL_MS;
+                    // SAFETY: live tracked ped on the main script thread.
+                    let _ = unsafe { engine_request_ped_ragdoll(base, cv, av.handle, ms, ms, 0) };
+                }
+                av.loco.reset_after_snap();
+                av.height = PedHeightFollow::default();
+                av.last_update = now;
+                continue;
+            }
+            // A reload on the player's screen plays here too, once per reload.
+            let reloading = st.flags & player_flags::RELOADING != 0 && desired_seat.is_none();
+            if reloading && !av.reloading {
+                // SAFETY: live tracked ped on the main script thread.
+                unsafe { make_ped_reload(base, cv, av.ped_ptr) };
+            }
+            av.reloading = reloading;
 
             // Run exit checks on any previous car and process death first. A missing
             // destination is never a request to walk, even after a long model load.
@@ -9059,6 +9488,9 @@ impl StandaloneWorldSync {
                             last_rot_quat: quat_normalize(st.rot_quat),
                             interp,
                             last_flags: 0,
+                            engine_off: false,
+                            light_keys_locked: false,
+                            wheels_at: None,
                             steer_seen: false,
                             inputs: crate::vehicle_inputs::RemoteInputs::default(),
                             last_plate: String::new(),
@@ -9136,6 +9568,13 @@ impl StandaloneWorldSync {
                 // The driver's own game owns this car's lights: the server's echo of them must
                 // never switch them (it lags, and "none" would turn them off).
                 visuals.flags = keep_own_light_flags(visuals.flags, rv.last_flags);
+                // The local player's indicators and brake lights are the game's again.
+                // SAFETY: live tracked car on the script thread.
+                if rv.light_keys_locked
+                    && unsafe { apply_vehicle_light_keys(base, cv, rv.veh_ptr, None) }
+                {
+                    rv.light_keys_locked = false;
+                }
                 unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
                 let live_pos = read_entity_pos(rv.veh_ptr).unwrap_or(st.pos);
                 rv.last_pos = live_pos;
@@ -9175,6 +9614,8 @@ impl StandaloneWorldSync {
                 rv.driver_exit_grace_until =
                     Some(now + driver_exit_grace_duration(self.last_rtt_ms));
                 self.last_local_veh_ptr = Some((rv.veh_ptr, now));
+                // The keys were the local player's: write the server's state into them again.
+                rv.last_flags = (rv.last_flags & !LIGHT_KEY_FLAGS) | (!st.flags & LIGHT_KEY_FLAGS);
                 let visuals = vehicle_visuals_at(st, st.steer_angle);
                 unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
                 continue;
@@ -9234,6 +9675,24 @@ impl StandaloneWorldSync {
                 .max(rv.interp.take_max_correction());
             let visuals = vehicle_visuals_at(st, sampled.steer_angle);
             unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
+            // Rolling and steered wheels from the network speed and wheel angle.
+            let forward = quat_rotate_vec3(sampled.rot_quat, [0.0, 1.0, 0.0]);
+            let speed: f32 = (0..3).map(|i| sampled.vel[i] * forward[i]).sum();
+            let dt = rv
+                .wheels_at
+                .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32());
+            rv.wheels_at = Some(now);
+            // SAFETY: live tracked car on the script thread.
+            unsafe {
+                spin_remote_wheels(
+                    base,
+                    cv,
+                    rv.veh_ptr,
+                    speed,
+                    steer_to_apply(sampled.steer_angle),
+                    dt,
+                )
+            };
             // The driver's own inputs, on every tick, so the engine can work the wheels and brakes.
             let tick = stamp.map(|frame| frame.stamp.tick);
             if let Some(inputs) = rv.inputs.step(st.inputs, tick, moving, now)
@@ -9483,6 +9942,9 @@ impl StandaloneWorldSync {
                 last_rot_quat: quat_normalize(st.rot_quat),
                 interp,
                 last_flags: bound_car_first_flags(st.flags),
+                engine_off: false,
+                light_keys_locked: false,
+                wheels_at: None,
                 steer_seen: false,
                 inputs: crate::vehicle_inputs::RemoteInputs::default(),
                 last_plate: String::new(),
@@ -11824,6 +12286,13 @@ unsafe fn engine_unseat_ped_now(
         PedSeatState::OnFoot => UnseatOutcome::Unseated,
     };
     (outcome, veh)
+}
+
+/// Drops the "car we drove a moment ago" condition read when that car's memory goes away.
+fn forget_driven_condition_read(slot: &mut Option<(NetEntityId, usize, u32, u64)>, ptr: usize) {
+    if slot.is_some_and(|(_, driven, _, _)| driven == ptr) {
+        *slot = None;
+    }
 }
 
 /// One `remote_veh_despawn` line per remote vehicle that leaves this client, so the time from a
@@ -14793,6 +15262,24 @@ pub unsafe fn engine_set_ped_invincible(
     true
 }
 
+/// Plays a reload of the weapon in hand on another player's copy (`MakePedReload`). A copy with
+/// no script handle yet, or a build without the native, does nothing.
+///
+/// # Safety
+/// Main script tick with a live ped.
+unsafe fn make_ped_reload(base: usize, cv: &ResolvedCombatVehicleSync, ped: usize) {
+    // SAFETY: see the function's contract.
+    let Some(guid) = (unsafe { entity_ptr_to_native_guid(base, cv, ped) }) else {
+        return;
+    };
+    let mut args = crate::native_invoker::NativeCallArgs::with_returns(1);
+    args.push_guid(guid);
+    // SAFETY: as above.
+    let _ = unsafe {
+        crate::native_invoker::invoke_sync_optional(crate::native_hashes::MAKE_PED_RELOAD, &mut args)
+    };
+}
+
 /// Whether the engine's health leaves no room above the dead line (`max - dead_threshold`), so
 /// any damage it does kills.
 pub fn health_band_is_zero(max: f32, dead_threshold: f32) -> bool {
@@ -15037,11 +15524,27 @@ unsafe fn engine_apply_vehicle_visuals(
         }
         let ind_mask = vehicle_flags::INDICATOR_LEFT | vehicle_flags::INDICATOR_RIGHT;
         let mut ind_pending = false;
-        if (flags_diff & ind_mask) != 0 {
+        // Indicators, hazards and brake lights through the car's light keys, locked so the
+        // game's own "no driver, lights off" pass on a copy cannot clear them.
+        // SAFETY: live tracked car on the main script thread.
+        if (flags_diff & LIGHT_KEY_FLAGS) != 0
+            && unsafe { apply_vehicle_light_keys(base, cv, rv.veh_ptr, Some(eff_flags)) }
+        {
+            rv.light_keys_locked = true;
+        } else if (flags_diff & ind_mask) != 0 {
             // SAFETY: live tracked car on the main script thread. A car with no script handle yet
             // is retried on the next tick.
             ind_pending =
                 !unsafe { apply_vehicle_indicators_native(base, cv, rv.veh_ptr, eff_flags) };
+        }
+        // Engine: only the driver's switch-off and the switch back on are applied. Cars that never
+        // had the bit (parked, older senders) are left to the game.
+        let engine_on = eff_flags & vehicle_flags::ENGINE_ON != 0;
+        let had_engine_bit = rv.last_flags & vehicle_flags::ENGINE_ON != 0;
+        if (engine_on && rv.engine_off) || (!engine_on && had_engine_bit) {
+            // SAFETY: live tracked car on the main script thread.
+            unsafe { engine_set_veh_engine_and_handbrake(base, cv, rv.veh_ptr, engine_on, false) };
+            rv.engine_off = !engine_on;
         }
         let mut lock_pending = false;
         if (flags_diff & vehicle_flags::LOCKED) != 0 {
@@ -16578,25 +17081,49 @@ pub unsafe fn read_vehicle_appearance_comp(
             return Some(comp);
         }
     }
-    // Fallback: direct read-only ECS slot lookup (`veh_comp_stride` / `veh_comp_map` / `veh_comp_pools`).
+    unsafe { vehicle_comp_in_slot(base, cv, veh_ptr, VEH_COMP_APPEARANCE_SLOT) }
+}
+
+/// A vehicle's ECS component in `slot`, by direct read-only lookup (`veh_comp_stride` /
+/// `veh_comp_map` / `veh_comp_pools`). `None` when `veh_ptr` is not a live vehicle or the car has
+/// no such component.
+///
+/// # Safety
+/// Main script thread only with validated live `veh_ptr`.
+unsafe fn vehicle_comp_in_slot(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    slot_index: usize,
+) -> Option<usize> {
+    if !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) != Some(ENTITY_TYPE_VEHICLE)
+    {
+        return None;
+    }
+    let handle = read_u32_safe(veh_ptr + ENTITY_HANDLE_OFF)?;
+    if (handle & 0x003e_0000) != 0x0004_0000 {
+        return None;
+    }
     let stride = read_u32_safe(base + cv.veh_comp_stride?)? as usize;
     let map = read_usize_safe(base + cv.veh_comp_map?)?;
     let pools = read_usize_safe(base + cv.veh_comp_pools?)?;
     let ent_idx = (handle & HANDLE_INDEX_MASK) as usize;
     if ent_idx == HANDLE_INDEX_MASK as usize
         || !(1..=512).contains(&stride)
-        || VEH_COMP_APPEARANCE_SLOT >= stride
+        || slot_index >= stride
         || !is_plausible_user_ptr(map)
         || !is_plausible_user_ptr(pools)
     {
         return None;
     }
-    let slot = read_u16_safe(map + 2 * (ent_idx * stride + VEH_COMP_APPEARANCE_SLOT))?;
+    let slot = read_u16_safe(map + 2 * (ent_idx * stride + slot_index))?;
     if slot == 0xFFFF {
         return None;
     }
-    let pool_base = read_usize_safe(pools + VEH_COMP_APPEARANCE_SLOT * 16)?;
-    let elem_size = read_usize_safe(pools + VEH_COMP_APPEARANCE_SLOT * 16 + 8)?;
+    let pool_base = read_usize_safe(pools + slot_index * 16)?;
+    let elem_size = read_usize_safe(pools + slot_index * 16 + 8)?;
     if !is_plausible_user_ptr(pool_base) || !(1..=0x4_0000).contains(&elem_size) {
         return None;
     }
@@ -17320,10 +17847,11 @@ pub unsafe fn apply_vehicle_lights_comp(
     true
 }
 
-/// Light, siren and indicator bits of `flags` replaced by those already applied, for the car the
-/// local player drives.
+/// Light, siren, indicator and engine bits of `flags` replaced by those already applied, for the
+/// car the local player drives.
 fn keep_own_light_flags(flags: u16, applied: u16) -> u16 {
-    let mask = vehicle_flags::HEADLIGHTS
+    let mask = vehicle_flags::ENGINE_ON
+        | vehicle_flags::HEADLIGHTS
         | vehicle_flags::HIGHBEAMS
         | vehicle_flags::BRAKE_LIGHTS
         | vehicle_flags::SIREN_LIGHTS
@@ -17589,41 +18117,185 @@ pub unsafe fn apply_vehicle_door_state(
     }
 }
 
-/// Bursts a vehicle tire (`wheel_id` in `0..=7`) via PE-verified `veh_set_tyre_burst` with full
-/// pointer/bounds/alignment guards and graceful fallback when absent.
+/// ECS slot of a vehicle's keyed light state: turn indicators, brake and reverse lights.
+const VEH_COMP_LIGHT_KEYS_SLOT: usize = 28;
+/// ECS slot of a vehicle's wheels.
+const VEH_COMP_WHEELS_SLOT: usize = 50;
+/// Light-state keys (`veh_light_key_set` / `veh_light_key_get`).
+const LIGHT_KEY_LEFT: u32 = 0xE91D_4563;
+const LIGHT_KEY_RIGHT: u32 = 0xF9C8_D7FC;
+const LIGHT_KEY_HAZARD: u32 = 0x4549_7C0D;
+const LIGHT_KEY_BRAKE: u32 = 0x6D5B_C0DC;
+/// The flags a copy shows through the light keys.
+pub(crate) const LIGHT_KEY_FLAGS: u16 =
+    vehicle_flags::INDICATOR_LEFT | vehicle_flags::INDICATOR_RIGHT | vehicle_flags::BRAKE_LIGHTS;
+
+/// The light-key writes that show `flags` on a copy, every "off" first: a locked key blocks the
+/// engine's own unlocked "turn the other side off" writes, so the order matters. Both indicators
+/// mean hazards.
+fn light_key_writes(flags: u16) -> [(u32, bool); 4] {
+    let left = flags & vehicle_flags::INDICATOR_LEFT != 0;
+    let right = flags & vehicle_flags::INDICATOR_RIGHT != 0;
+    let hazard = left && right;
+    let mut keys = [
+        (LIGHT_KEY_HAZARD, hazard),
+        (LIGHT_KEY_LEFT, left && !hazard),
+        (LIGHT_KEY_RIGHT, right && !hazard),
+        (LIGHT_KEY_BRAKE, flags & vehicle_flags::BRAKE_LIGHTS != 0),
+    ];
+    keys.sort_by_key(|&(_, on)| on);
+    keys
+}
+
+/// The indicator and brake-light bits a car shows, read from its light keys.
+fn light_key_flags(left: bool, right: bool, hazard: bool, brake: bool) -> u16 {
+    let mut flags = 0;
+    if left || hazard {
+        flags |= vehicle_flags::INDICATOR_LEFT;
+    }
+    if right || hazard {
+        flags |= vehicle_flags::INDICATOR_RIGHT;
+    }
+    if brake {
+        flags |= vehicle_flags::BRAKE_LIGHTS;
+    }
+    flags
+}
+
+/// Sets (`Some`) or releases (`None`) a copy's turn indicators and brake lights through its light
+/// keys (`veh_light_key_set`), locked so the engine's own "no driver, lights off" pass cannot
+/// clear them. Released keys go back to the game and the player's own controls. `false` when the
+/// call is not resolved on this build or the car is not a vehicle.
 ///
 /// # Safety
 /// Must run on the main script tick thread with a valid live `veh_ptr`.
-pub unsafe fn apply_vehicle_tyre_burst(
+unsafe fn apply_vehicle_light_keys(
     base: usize,
     cv: &ResolvedCombatVehicleSync,
     veh_ptr: usize,
-    wheel_id: u8,
-    on_rim: bool,
-    burst: bool,
+    flags: Option<u16>,
 ) -> bool {
-    let Some(rva) = cv.veh_set_tyre_burst else {
+    let Some(rva) = cv.veh_light_key_set else {
         return false;
     };
-    if wheel_id > 7
-        || !is_plausible_user_ptr(base)
-        || !is_plausible_user_ptr(veh_ptr)
-        || (veh_ptr & 0x07) != 0
-        || !crate::discovery::is_readable_range(veh_ptr + VEH_ECS_ENTITY_ID_OFF, 4)
-    {
+    if unsafe { vehicle_comp_in_slot(base, cv, veh_ptr, VEH_COMP_LIGHT_KEYS_SLOT) }.is_none() {
         return false;
     }
-    type SetTyreBurstFn = unsafe extern "C" fn(*mut u8, i32, u8, u8, u32, u32);
-    let f: SetTyreBurstFn = unsafe { std::mem::transmute(base + rva) };
-    unsafe {
-        f(
-            veh_ptr as *mut u8,
-            i32::from(wheel_id),
-            u8::from(on_rim),
-            u8::from(burst),
-            0,
-            0,
-        );
+    type SetKeyFn = unsafe extern "C" fn(*mut u8, u32, u8, u8, i32, u32);
+    let f: SetKeyFn = unsafe { std::mem::transmute(base + rva) };
+    match flags {
+        Some(flags) => {
+            for (key, on) in light_key_writes(flags) {
+                unsafe { f(veh_ptr as *mut u8, key, 1, u8::from(on), 0, 0) };
+            }
+        }
+        None => {
+            for (key, _) in light_key_writes(0) {
+                unsafe { f(veh_ptr as *mut u8, key, 0, 0, 0, 0) };
+            }
+        }
+    }
+    true
+}
+
+/// The turn indicators and brake lights the game shows on `veh_ptr` (the local player's car), read
+/// from its light keys: the player's indicator keys, AI and script lights and the handbrake rule
+/// for brake lights. `None` when the read is not resolved on this build.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn read_vehicle_light_keys(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+) -> Option<u16> {
+    let rva = cv.veh_light_key_get?;
+    let comp = unsafe { vehicle_comp_in_slot(base, cv, veh_ptr, VEH_COMP_LIGHT_KEYS_SLOT) }?;
+    type GetKeyFn = unsafe extern "C" fn(*mut u8, u32) -> u8;
+    let f: GetKeyFn = unsafe { std::mem::transmute(base + rva) };
+    let on = |key| unsafe { f(comp as *mut u8, key) } != 0;
+    Some(light_key_flags(
+        on(LIGHT_KEY_LEFT),
+        on(LIGHT_KEY_RIGHT),
+        on(LIGHT_KEY_HAZARD),
+        on(LIGHT_KEY_BRAKE),
+    ))
+}
+
+/// Wheels component (`VEH_COMP_WHEELS_SLOT`): wheel count and the array of wheel objects.
+const WHEELS_COUNT_OFF: usize = 0x94;
+const WHEELS_ARRAY_OFF: usize = 0x98;
+/// Wheel object: owning vehicle, "steer changed" byte, wheel flags, spin angle (radians, ±π),
+/// tyre radius (m), steer angle (radians) and the previous steer the engine compares against.
+const WHEEL_VEHICLE_OFF: usize = 0x1160;
+const WHEEL_DIRTY_OFF: usize = 0x1194;
+const WHEEL_FLAGS_OFF: usize = 0x1198;
+const WHEEL_SPIN_OFF: usize = 0x1280;
+const WHEEL_RADIUS_OFF: usize = 0x1290;
+const WHEEL_STEER_OFF: usize = 0x12BC;
+const WHEEL_PREV_STEER_OFF: usize = 0x12C0;
+const WHEEL_FLAG_STEERED: usize = 0x08;
+const WHEEL_STEER_CHANGED: u8 = 0x04;
+const MAX_WHEELS: usize = 16;
+/// Longest frame a wheel is rolled for (a hitch must not spin it a whole turn).
+const WHEEL_MAX_DT: f32 = 0.1;
+
+/// A wheel's spin angle after rolling at `speed` m/s for `dt` s, wrapped to ±π as the engine
+/// keeps it (the engine subtracts, so forward speed lowers the angle).
+fn rolled_wheel_angle(angle: f32, speed: f32, radius: f32, dt: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    if !angle.is_finite() || !speed.is_finite() || !radius.is_finite() || radius <= 0.05 {
+        return if angle.is_finite() { angle } else { 0.0 };
+    }
+    (angle - speed / radius * dt.clamp(0.0, WHEEL_MAX_DT) + PI).rem_euclid(TAU) - PI
+}
+
+/// Rolls a copy's wheels at `speed` m/s and turns its steered wheels to `steer` radians. The game
+/// poses wheel bones from these two values every frame without physics, so the copy's body stays
+/// asleep.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+unsafe fn spin_remote_wheels(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    speed: f32,
+    steer: f32,
+    dt: f32,
+) -> bool {
+    let Some(comp) = (unsafe { vehicle_comp_in_slot(base, cv, veh_ptr, VEH_COMP_WHEELS_SLOT) })
+    else {
+        return false;
+    };
+    let count = read_u32_safe(comp + WHEELS_COUNT_OFF).map_or(0, |n| (n as i32).clamp(0, MAX_WHEELS as i32) as usize);
+    let Some(arr) = read_usize_safe(comp + WHEELS_ARRAY_OFF).filter(|&a| is_plausible_user_ptr(a))
+    else {
+        return false;
+    };
+    for i in 0..count {
+        let Some(w) = read_usize_safe(arr + 8 * i).filter(|&w| is_plausible_user_ptr(w)) else {
+            continue;
+        };
+        if read_usize_safe(w + WHEEL_VEHICLE_OFF) != Some(veh_ptr)
+            || !crate::discovery::is_writable_range(w + WHEEL_DIRTY_OFF, WHEEL_PREV_STEER_OFF + 4 - WHEEL_DIRTY_OFF)
+        {
+            continue;
+        }
+        let f = |off: usize| f32::from_bits(read_u32_safe(w + off).unwrap_or(0));
+        let spin = rolled_wheel_angle(f(WHEEL_SPIN_OFF), speed, f(WHEEL_RADIUS_OFF), dt);
+        // SAFETY: checked writable above; aligned f32 stores the pose job reads at worst a frame late.
+        unsafe { ((w + WHEEL_SPIN_OFF) as *mut f32).write_unaligned(spin) };
+        let steered = read_usize_safe(w + WHEEL_FLAGS_OFF).is_some_and(|fl| fl & WHEEL_FLAG_STEERED != 0);
+        let old = f(WHEEL_STEER_OFF);
+        if steered && old != steer {
+            unsafe {
+                ((w + WHEEL_PREV_STEER_OFF) as *mut f32).write_unaligned(old);
+                ((w + WHEEL_STEER_OFF) as *mut f32).write_unaligned(steer);
+                let dirty = (w + WHEEL_DIRTY_OFF) as *mut u8;
+                dirty.write(dirty.read() | WHEEL_STEER_CHANGED);
+            }
+        }
     }
     true
 }
@@ -17670,6 +18342,17 @@ mod netfeel_replay;
 
 #[cfg(test)]
 mod layout_tests {
+
+    #[test]
+    fn a_destroyed_car_is_no_longer_read_for_condition() {
+        let mut slot = Some((NetEntityId(51), 0x1000usize, 7u32, 99u64));
+        forget_driven_condition_read(&mut slot, 0x2000);
+        assert!(slot.is_some(), "another car's destroy keeps the read");
+        forget_driven_condition_read(&mut slot, 0x1000);
+        assert!(slot.is_none(), "the driven car's destroy drops the read");
+        forget_driven_condition_read(&mut slot, 0x1000);
+        assert!(slot.is_none());
+    }
 
     #[test]
     fn only_granted_weapons_are_allowed() {
@@ -19088,6 +19771,9 @@ mod layout_tests {
             downed: false,
             pvp_applied: None,
             dead_here_since: None,
+            applied_health: None,
+            knocked_since: None,
+            reloading: false,
         }
     }
 
@@ -19219,6 +19905,9 @@ mod layout_tests {
                 last_rot_quat: rot,
                 interp: VehicleInterpBuffer::new(rot),
                 last_flags: 0,
+                engine_off: false,
+                light_keys_locked: false,
+                wheels_at: None,
                 steer_seen: false,
                 inputs: crate::vehicle_inputs::RemoteInputs::default(),
                 last_plate: String::new(),
@@ -19637,6 +20326,9 @@ mod layout_tests {
             last_rot_quat: [0.0, 0.0, 0.0, 1.0],
             interp: VehicleInterpBuffer::default(),
             last_flags: 0,
+            engine_off: false,
+            light_keys_locked: false,
+            wheels_at: None,
             steer_seen: false,
             inputs: crate::vehicle_inputs::RemoteInputs::default(),
             last_plate: String::new(),
@@ -20684,6 +21376,22 @@ mod layout_tests {
     }
 
     #[test]
+    fn task_anim_refuses_recycled_unready_or_downed_copies() {
+        let mut body = [0u8; 256];
+        let mut avatar = attached_avatar(Instant::now(), &mut body, (NetEntityId(9), 1, 0), true);
+        assert!(avatar.accepts_task_anim());
+        avatar.downed = true;
+        assert!(!avatar.accepts_task_anim());
+        avatar.downed = false;
+        avatar.missing_comps = 1;
+        assert!(!avatar.accepts_task_anim());
+        avatar.missing_comps = 0;
+        body[ENTITY_HANDLE_OFF] ^= 1;
+        assert!(!avatar.accepts_task_anim());
+        std::hint::black_box(&body);
+    }
+
+    #[test]
     fn wardrobe_wake_cannot_send_a_walking_task_to_other_players_or_riders() {
         let now = Instant::now();
         let mut world = StandaloneWorldSync::new();
@@ -21168,6 +21876,25 @@ mod layout_tests {
         });
         COMP40.store(std::ptr::null_mut(), Ordering::Relaxed);
         assert!(!unsafe { set_ped_config_flag_bit(base, &ext, valid_ped, 121, true) });
+    }
+
+    #[test]
+    fn a_parked_car_we_own_nearby_shares_its_tune_without_a_driver() {
+        let me = PlayerId(3);
+        let parked = VehicleState {
+            owner: me,
+            pos: [10.0, 0.0, 0.0],
+            seat_occupants: vec![(1, PlayerId(7))],
+            ..VehicleState::default()
+        };
+        assert!(is_owned_parked_nearby(&parked, Some(me), [0.0; 3]));
+        assert!(!is_owned_parked_nearby(&parked, None, [0.0; 3]));
+        let theirs = VehicleState { owner: PlayerId(7), ..parked.clone() };
+        assert!(!is_owned_parked_nearby(&theirs, Some(me), [0.0; 3]));
+        let driven = VehicleState { seat_occupants: vec![(0, PlayerId(7))], ..parked.clone() };
+        assert!(!is_owned_parked_nearby(&driven, Some(me), [0.0; 3]));
+        let far = [crate::vehicle_condition::OWNED_READ_RADIUS_M + 11.0, 0.0, 0.0];
+        assert!(!is_owned_parked_nearby(&parked, Some(me), far));
     }
 
     #[test]
@@ -21744,9 +22471,54 @@ mod layout_tests {
     #[test]
     fn the_local_drivers_car_keeps_its_own_lights() {
         let own = vehicle_flags::HEADLIGHTS | vehicle_flags::HIGHBEAMS;
-        let echo = vehicle_flags::ENGINE_ON | vehicle_flags::LOCKED;
+        let echo = vehicle_flags::LOCKED;
         assert_eq!(keep_own_light_flags(echo, own), echo | own);
         assert_eq!(keep_own_light_flags(echo | own, 0), echo);
+        // The server's late echo never switches the driver's own engine either way.
+        let engine = vehicle_flags::ENGINE_ON;
+        assert_eq!(keep_own_light_flags(echo, own | engine), echo | own | engine);
+        assert_eq!(keep_own_light_flags(echo | engine, own), echo | own);
+    }
+
+    #[test]
+    fn light_keys_write_every_off_before_any_on() {
+        use vehicle_flags::{BRAKE_LIGHTS, INDICATOR_LEFT, INDICATOR_RIGHT};
+        let on = |flags| -> Vec<u32> {
+            let w = light_key_writes(flags);
+            // Offs first: a locked "on" must never be followed by an "off" of another key.
+            assert!(w.windows(2).all(|p| p[0].1 <= p[1].1));
+            w.iter().filter(|k| k.1).map(|k| k.0).collect()
+        };
+        assert_eq!(on(0), Vec::<u32>::new());
+        assert_eq!(on(INDICATOR_LEFT), [LIGHT_KEY_LEFT]);
+        assert_eq!(on(INDICATOR_RIGHT | BRAKE_LIGHTS), [LIGHT_KEY_RIGHT, LIGHT_KEY_BRAKE]);
+        assert_eq!(on(INDICATOR_LEFT | INDICATOR_RIGHT), [LIGHT_KEY_HAZARD]);
+        // Reading back gives the same bits; hazards travel as both indicators.
+        assert_eq!(
+            light_key_flags(false, false, true, true),
+            INDICATOR_LEFT | INDICATOR_RIGHT | BRAKE_LIGHTS
+        );
+        assert_eq!(light_key_flags(true, false, false, false), INDICATOR_LEFT);
+        assert_eq!(LIGHT_KEY_FLAGS, INDICATOR_LEFT | INDICATOR_RIGHT | BRAKE_LIGHTS);
+    }
+
+    #[test]
+    fn wheels_roll_with_speed_and_stay_within_half_a_turn() {
+        use std::f32::consts::PI;
+        // 10 m/s on a 0.35 m wheel for a 60 fps frame: the engine's sign, forward lowers the angle.
+        let a = rolled_wheel_angle(0.0, 10.0, 0.35, 1.0 / 60.0);
+        assert!((a + 10.0 / 0.35 / 60.0).abs() < 1e-5);
+        assert!(rolled_wheel_angle(0.0, -10.0, 0.35, 1.0 / 60.0) > 0.0);
+        let wrapped = rolled_wheel_angle(-3.0, 10.0, 0.35, 0.05);
+        assert!((-PI..=PI).contains(&wrapped));
+        // A hitch is capped; a missing radius or a bad value leaves the wheel alone.
+        assert_eq!(
+            rolled_wheel_angle(0.5, 10.0, 0.35, 5.0),
+            rolled_wheel_angle(0.5, 10.0, 0.35, 0.1)
+        );
+        assert_eq!(rolled_wheel_angle(0.5, 10.0, 0.0, 0.016), 0.5);
+        assert_eq!(rolled_wheel_angle(0.5, f32::NAN, 0.35, 0.016), 0.5);
+        assert_eq!(rolled_wheel_angle(f32::NAN, 1.0, 0.35, 0.016), 0.0);
     }
 
     #[test]
@@ -22037,7 +22809,8 @@ mod layout_tests {
         map.insert("veh_set_siren_active".to_owned(), 0x04aa_56d0);
         let cv = ResolvedCombatVehicleSync::from_symbol_map(&map);
         assert_eq!(cv.veh_set_door_shut, Some(0x04a9_da10));
-        assert_eq!(cv.veh_set_tyre_burst, Some(0x04aa_1570));
+        // The old name of the light-key setter still resolves it.
+        assert_eq!(cv.veh_light_key_set, Some(0x04aa_1570));
         assert_eq!(cv.veh_set_window_state, Some(0x05aa_c780));
         assert_eq!(cv.veh_comp_lights_get, Some(0x04da_0df0));
         assert_eq!(cv.veh_comp_siren_get, Some(0x04ec_2d10));
@@ -22076,14 +22849,10 @@ mod layout_tests {
                 false,
                 true
             ));
-            assert!(!apply_vehicle_tyre_burst(
-                0x1000_0000,
-                &cv,
-                0x2000_0000,
-                9,
-                true,
-                true
-            ));
+            assert!(!apply_vehicle_light_keys(0x1000_0000, &cv, 0x2000_0000, Some(0xFF)));
+            assert!(!apply_vehicle_light_keys(0x1000_0000, &empty, 0x2000_0000, None));
+            assert!(read_vehicle_light_keys(0x1000_0000, &cv, 0x2000_0000).is_none());
+            assert!(!spin_remote_wheels(0x1000_0000, &cv, 0x2000_0000, 5.0, 0.2, 0.016));
             assert!(!apply_vehicle_window_state(
                 0x1000_0000,
                 &cv,

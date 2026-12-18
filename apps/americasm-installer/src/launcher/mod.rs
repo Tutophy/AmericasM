@@ -27,6 +27,7 @@ use americasm_installer::hub::alerts::{
     availability_alerts_path_for_target, load_alert_config, save_alert_config,
 };
 use americasm_installer::hub::catalog::canonical_endpoint_key;
+use americasm_installer::hub::language::{LANGUAGE_FILTERS, LanguageFilter};
 use americasm_installer::hub::media::{
     MEDIA_FETCH_TIMEOUT, default_media_cache_dir, fetch_server_media_bytes,
     validate_discord_invite_url, validate_media_url, validate_website_url,
@@ -100,6 +101,7 @@ const WM_APP_WHITELIST: u32 = WM_APP + 44;
 const WM_APP_PREFETCH: u32 = WM_APP + 45;
 const WM_APP_CACHE_SCAN: u32 = WM_APP + 46;
 const WM_APP_SERVER_INFO: u32 = WM_APP + 47;
+const WM_APP_BUG_REPORTS: u32 = WM_APP + 48;
 
 const TIMER_CARET: usize = 3102;
 const TIMER_TOAST: usize = 3103;
@@ -442,6 +444,9 @@ pub struct State {
     pub series_s: bool,
     /// The player follows the experimental update channel.
     pub experimental: bool,
+    /// The player's answer to "send anonymous bug reports?" (Ask shows the popup).
+    pub bug_consent: americasm_installer::bug_report::Consent,
+    bug_rx: Option<Receiver<americasm_installer::bug_report::RunOutcome>>,
     pub onboarding_dismissed: bool,
     pub onboarding_active: bool,
     pub force_show_onboarding: bool,
@@ -486,6 +491,15 @@ pub struct State {
     pub page_t: f32,
     pub detail: Option<String>,
     pub filter: usize,
+    /// The language pill picked (`LANGUAGE_FILTERS`).
+    pub lang_filter: usize,
+    /// The language name to show over the row's language chip under the mouse, drawn after
+    /// the rows so no later row covers it.
+    pub lang_tip: Option<(String, R)>,
+    /// Where the rows' language chips were drawn last frame, and which one (if any) the
+    /// mouse is over: moving onto or off one repaints, to show or hide its label.
+    pub lang_chips: Vec<R>,
+    pub over_lang_chip: Option<usize>,
     pub hide_empty: bool,
     pub hide_full: bool,
     pub sort: ServerSort,
@@ -626,6 +640,16 @@ impl State {
             cache_scan_gen: 0,
             series_s,
             experimental: read_update_channel() == UpdateChannel::Experimental,
+            // Tests must not read this machine's answer: the one-time popup would cover the page.
+            bug_consent: if cfg!(test) {
+                americasm_installer::bug_report::Consent::No
+            } else {
+                AppDataLayout::resolve().map_or(
+                    americasm_installer::bug_report::Consent::No,
+                    |l| americasm_installer::bug_report::BugReportSettings::load(&l.app_dir).consent,
+                )
+            },
+            bug_rx: None,
             onboarding_dismissed,
             onboarding_active: false,
             force_show_onboarding: false,
@@ -664,6 +688,10 @@ impl State {
             page_t: 0.0,
             detail: None,
             filter: 0,
+            lang_filter: 0,
+            lang_tip: None,
+            lang_chips: Vec::new(),
+            over_lang_chip: None,
             hide_empty: false,
             hide_full: false,
             sort: ServerSort::Players,
@@ -758,6 +786,110 @@ impl State {
         self.start_preflight();
         self.start_local_resource_cache_scan();
         self.refresh_servers();
+        self.start_bug_reports();
+    }
+
+    /// Launcher app folder plus the log and crash-log files the game may have written.
+    fn bug_report_paths(&self) -> Option<(PathBuf, Vec<PathBuf>, Vec<PathBuf>)> {
+        let app_dir = AppDataLayout::resolve()?.app_dir;
+        let mut layouts: Vec<AppDataLayout> = Vec::new();
+        if let Some(l) = self
+            .target_dir
+            .as_deref()
+            .and_then(|d| resolve_active_appdata_for_target(d, false))
+        {
+            layouts.push(l);
+        }
+        if let Some(l) = AppDataLayout::resolve() {
+            layouts.push(l);
+        }
+        let mut logs: Vec<PathBuf> = Vec::new();
+        let mut crashes: Vec<PathBuf> = Vec::new();
+        for l in &layouts {
+            logs.push(l.logs_dir.join("americasm.log"));
+            logs.push(l.root.join("americasm.log"));
+            crashes.push(l.data_mp_dir.join("asi-crash.log"));
+        }
+        if let Some(d) = &self.target_dir {
+            logs.push(d.join("logs").join("americasm.log"));
+            crashes.push(d.join("data-mp").join("asi-crash.log"));
+        }
+        logs.dedup();
+        crashes.dedup();
+        Some((app_dir, logs, crashes))
+    }
+
+    /// With reports on: looks for new problems and sends them on a worker thread.
+    fn start_bug_reports(&mut self) {
+        use americasm_installer::bug_report;
+        if self.bug_consent != bug_report::Consent::Yes || self.bug_rx.is_some() {
+            return;
+        }
+        let Some((app_dir, logs, crashes)) = self.bug_report_paths() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.bug_rx = Some(rx);
+        let hwnd = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let out = bug_report::run_once(&app_dir, &logs, &crashes, &bug_report::send_report);
+            let _ = tx.send(out);
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_APP_BUG_REPORTS, 0, 0);
+            }
+        });
+    }
+
+    fn apply_bug_reports(&mut self) {
+        let Some(rx) = &self.bug_rx else { return };
+        let Ok(out) = rx.try_recv() else { return };
+        self.bug_rx = None;
+        if out.sent > 0 {
+            self.toast(
+                if out.sent == 1 {
+                    "Sent an anonymous bug report to the developers. Thanks for helping!".to_owned()
+                } else {
+                    format!(
+                        "Sent {} anonymous bug reports to the developers. Thanks for helping!",
+                        out.sent
+                    )
+                },
+                ToastKind::Success,
+            );
+        }
+        self.invalidate();
+    }
+
+    /// Saves the player's answer (popup or Settings switch).
+    fn set_bug_consent(&mut self, on: bool) {
+        use americasm_installer::bug_report::{self, BugReportSettings};
+        let Some((app_dir, _, crashes)) = self.bug_report_paths() else {
+            self.toast("Couldn't save the bug report setting.", ToastKind::Error);
+            return;
+        };
+        let mut s = BugReportSettings::load(&app_dir);
+        s.set_consent(
+            on,
+            &bug_report::utc_ts(SystemTime::now()),
+            bug_report::newest_mtime(&crashes),
+        );
+        if s.save(&app_dir).is_err() {
+            self.toast("Couldn't save the bug report setting.", ToastKind::Error);
+            return;
+        }
+        self.bug_consent = s.consent;
+        if on {
+            self.toast(
+                "Anonymous bug reports are on. Thank you! Change it any time in Settings.",
+                ToastKind::Success,
+            );
+        } else {
+            bug_report::clear_queue(&app_dir);
+            if self.page == Page::Settings {
+                self.toast("Anonymous bug reports are off.", ToastKind::Info);
+            }
+        }
+        self.invalidate();
     }
 
     fn start_preflight(&mut self) {
@@ -831,7 +963,7 @@ impl State {
                     };
                 }
                 Update::Finished => finished = true,
-                Update::Trust(_) | Update::Status(_) => {}
+                Update::Trust(_) | Update::Locales(_) | Update::Status(_) => {}
             }
             let fired = self.alert_tracker.ingest_refresh_update(&update, now);
             if !fired.is_empty() {
@@ -979,6 +1111,20 @@ impl State {
         }
     }
 
+    /// The language filter picked on the Servers page.
+    pub fn language_filter(&self) -> LanguageFilter {
+        LANGUAGE_FILTERS[self.lang_filter.min(LANGUAGE_FILTERS.len() - 1)].2
+    }
+
+    /// Servers in the picked category that the language pill `lang` keeps.
+    pub fn language_count(&self, lang: LanguageFilter) -> usize {
+        let kind = FILTERS[self.filter.min(FILTERS.len() - 1)].1;
+        self.entries
+            .iter()
+            .filter(|e| Self::matches_filter_kind(e, kind) && lang.matches(e.locale.as_deref()))
+            .count()
+    }
+
     pub fn filter_count(&self, kind: ServerFilterKind) -> usize {
         self.entries
             .iter()
@@ -988,6 +1134,7 @@ impl State {
 
     pub fn filtered(&self) -> Vec<HubServerEntry> {
         let kind = FILTERS[self.filter.min(FILTERS.len() - 1)].1;
+        let language = self.language_filter();
         let base_tab = match kind {
             ServerFilterKind::Favorites => HubTab::Favorites,
             ServerFilterKind::Lan => HubTab::Lan,
@@ -997,6 +1144,7 @@ impl State {
             filter_hub_servers(&self.entries, &self.search.text, base_tab)
                 .into_iter()
                 .filter(|e| Self::matches_filter_kind(e, kind))
+                .filter(|e| language.matches(e.locale.as_deref()))
                 .filter(|e| {
                     if self.hide_empty {
                         let online_players = e.players.map_or(0, |p| p.0);
@@ -1189,7 +1337,7 @@ impl State {
         }
         let Some((host_port, specs)) = self.prefetch_specs.get(&key).cloned() else {
             self.toast(
-                "Pre-download isn't published by this server yet — assets will download on join.",
+                "This server doesn't offer pre-download yet. Its files download when you join.",
                 ToastKind::Info,
             );
             self.invalidate();
@@ -1308,11 +1456,11 @@ impl State {
                             },
                         );
                         let msg = if report.bytes_downloaded == 0 {
-                            "Server assets verified in local cache — ready for instant join."
+                            "This server's files are already downloaded. You can join right away."
                                 .to_owned()
                         } else {
                             let mb = (report.bytes_downloaded as f64 / (1024.0 * 1024.0)).max(0.1);
-                            format!("Pre-downloaded {mb:.1} MB — ready for instant join.")
+                            format!("Downloaded {mb:.1} MB. You can join right away.")
                         };
                         self.toast(msg, ToastKind::Success);
                     }
@@ -1870,7 +2018,7 @@ impl State {
                     if let Some((st, note)) = notif {
                         let (msg, kind) = match st {
                             ApplicationStatus::Accepted => (
-                                "Your whitelist application was approved — you can join now!"
+                                "Your whitelist application was approved. You can join now."
                                     .to_owned(),
                                 ToastKind::Success,
                             ),
@@ -2035,6 +2183,12 @@ impl State {
             return;
         };
         let raw = raw.trim().to_owned();
+        if americasm_installer::hub::catalog::is_directory_join_link(&raw) {
+            if !self.shell_open("open", &raw) {
+                self.toast("Couldn't open the server join page.", ToastKind::Error);
+            }
+            return;
+        }
         if raw.is_empty() {
             self.toast(
                 "Enter a server address first, or pick a server.",
@@ -2539,6 +2693,11 @@ impl State {
                 self.scroll.insert(Page::Servers, (0.0, 0.0));
                 self.anim.forget_rows();
             }
+            Id::LangFilter(i) => {
+                self.lang_filter = usize::from(i).min(LANGUAGE_FILTERS.len() - 1);
+                self.scroll.insert(Page::Servers, (0.0, 0.0));
+                self.anim.forget_rows();
+            }
             Id::ToggleHideEmpty => {
                 self.hide_empty = !self.hide_empty;
                 self.scroll.insert(Page::Servers, (0.0, 0.0));
@@ -2684,6 +2843,11 @@ impl State {
             }
             Id::SeriesToggle => self.set_series_s(!self.series_s),
             Id::ExperimentalToggle => self.set_experimental(!self.experimental),
+            Id::BugReportsToggle => self.set_bug_consent(
+                self.bug_consent != americasm_installer::bug_report::Consent::Yes,
+            ),
+            Id::BugConsentYes => self.set_bug_consent(true),
+            Id::BugConsentNo => self.set_bug_consent(false),
             Id::Recent(i) => {
                 if let Some(e) = self.recents().get(i).map(|e| e.endpoint.clone()) {
                     self.connect(&e);
@@ -3211,6 +3375,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 st.apply_news();
                 0
             }
+            WM_APP_BUG_REPORTS => {
+                st.apply_bug_reports();
+                0
+            }
             WM_APP_PREFLIGHT => {
                 st.apply_preflight();
                 0
@@ -3254,6 +3422,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let hover = st.hit_at(st.mouse.0, st.mouse.1).map(|h| h.id.clone());
                 if hover != st.hover {
                     st.hover = hover;
+                    st.invalidate();
+                }
+                let (mx, my) = st.mouse;
+                let over_chip = st.lang_chips.iter().position(|r| r.contains(mx, my));
+                if over_chip != st.over_lang_chip {
+                    st.over_lang_chip = over_chip;
                     st.invalidate();
                 }
                 0
@@ -3518,6 +3692,7 @@ mod render_tests {
             ],
         );
         a.server_id = "harbor-city-rp-ed25519".to_owned();
+        a.locale = Some("pt-BR".to_owned());
         a.favorite = true;
         a.last_connected_unix = 1_765_600_000;
         let mut b = entry(
@@ -3528,6 +3703,7 @@ mod render_tests {
             &["freeroam", "drift"],
         );
         b.last_connected_unix = 1_765_500_000;
+        b.locale = Some("pl-PL".to_owned());
         let c = entry(
             "Starfish Island Racing",
             "race.example.net:30120",
@@ -3535,13 +3711,14 @@ mod render_tests {
             48,
             &["racing"],
         );
-        let d = entry(
+        let mut d = entry(
             "Vice Metro Sandbox",
             "sandbox.example.net:30120",
             (14, 48),
             92,
             &["sandbox", "stunts"],
         );
+        d.locale = Some("en".to_owned());
         let mut e = entry("Local Dev Lobby", "192.168.1.20:30120", (3, 16), 4, &[]);
         e.lan = true;
         e.listed = false;

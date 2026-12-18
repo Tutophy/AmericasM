@@ -545,8 +545,13 @@ impl Lmp3Capabilities {
     pub const V3_VEHICLE_TIMESTAMP: Self = Self(1 << 17);
     /// Shared on-foot NPC replication, epoch-fenced ownership, damage routing & crowd thinning.
     pub const V3_SHARED_NPCS: Self = Self(1 << 18);
+    /// 4.0 Creator settings after the older fields of `CharacterCreate`
+    /// (`CharacterAppearance::settings`). A client sends them only when the server negotiated it.
+    pub const V4_APPEARANCE_EXT: Self = Self(1 << 19);
+    /// 4.0 sync registry: `Facets` messages (see [`crate::facet`]), first used for dents.
+    pub const V4_FACETS: Self = Self(1 << 20);
 
-    /// Bitwise union of all capabilities known to this build (`0x7_FFFF`).
+    /// Bitwise union of all capabilities known to this build (`0x1F_FFFF`).
     pub const ALL_KNOWN: Self = Self(
         Self::DELTA_BITPACK.0
             | Self::QUANTIZED_QUAT.0
@@ -566,10 +571,12 @@ impl Lmp3Capabilities {
             | Self::V3_ZSTD_RELIABLE.0
             | Self::V3_VOICE_DSP_META.0
             | Self::V3_VEHICLE_TIMESTAMP.0
-            | Self::V3_SHARED_NPCS.0,
+            | Self::V3_SHARED_NPCS.0
+            | Self::V4_APPEARANCE_EXT.0
+            | Self::V4_FACETS.0,
     );
 
-    /// Capabilities this build actually acts on server-side (`0x6_1FD1`).
+    /// Capabilities this build actually acts on server-side (`0xE_1FD1`).
     ///
     /// 2.0.0 peers advertise `0x1FF` in `__americasm:lmp3:hello` / `ack` although only bits
     /// `0, 4, 6, 7, 8` (`0x1D1`) changed behaviour in 2.0.0. Bits `1, 2, 3, 5` are permanently
@@ -586,11 +593,13 @@ impl Lmp3Capabilities {
             | Self::V3_ENTITY_SPAWN_ACK.0
             | Self::V3_VEHICLE_EXTENDED.0
             | Self::V3_VEHICLE_TIMESTAMP.0
-            | Self::V3_SHARED_NPCS.0,
+            | Self::V3_SHARED_NPCS.0
+            | Self::V4_APPEARANCE_EXT.0
+            | Self::V4_FACETS.0,
     );
 
     /// Capabilities actively wired and acted upon by the shipping `americasm-client-asi` V3.0
-    /// client (`0x2_1FD1` = legacy 2.0 `0x1D1` | `V3_SCOPED_STATE_BAGS` | `V3_OWNERSHIP_EPOCH`
+    /// client (`0xA_1FD1` = legacy 2.0 `0x1D1` | `V3_SCOPED_STATE_BAGS` | `V3_OWNERSHIP_EPOCH`
     /// | `V3_ENTITY_SPAWN_ACK` | `V3_VEHICLE_EXTENDED` | `V3_VEHICLE_TIMESTAMP`).
     ///
     /// `V3_VEHICLE_EXTENDED`: the client reads the car it drives (doors, tyres, windows, health)
@@ -609,7 +618,9 @@ impl Lmp3Capabilities {
             | Self::V3_OWNERSHIP_EPOCH.0
             | Self::V3_ENTITY_SPAWN_ACK.0
             | Self::V3_VEHICLE_EXTENDED.0
-            | Self::V3_VEHICLE_TIMESTAMP.0,
+            | Self::V3_VEHICLE_TIMESTAMP.0
+            | Self::V4_APPEARANCE_EXT.0
+            | Self::V4_FACETS.0,
     );
 
     /// Constructs capabilities from raw bits, preserving unknown future bits for diagnostics.
@@ -750,6 +761,8 @@ impl fmt::Display for Lmp3Capabilities {
             (Self::V3_VOICE_DSP_META, "V3_VOICE_DSP_META"),
             (Self::V3_VEHICLE_TIMESTAMP, "V3_VEHICLE_TIMESTAMP"),
             (Self::V3_SHARED_NPCS, "V3_SHARED_NPCS"),
+            (Self::V4_APPEARANCE_EXT, "V4_APPEARANCE_EXT"),
+            (Self::V4_FACETS, "V4_FACETS"),
         ];
         let mut first = true;
         for (flag, name) in known {

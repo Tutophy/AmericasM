@@ -50,9 +50,55 @@ pub fn is_shareable(look: &VehicleAppearanceState) -> bool {
 }
 
 /// Whether the local player should write this car's look: only when nobody has yet, so the
-/// look the car first had stays the one everyone sees.
-pub fn should_publish(existing_bag: Option<&[u8]>, read: &VehicleAppearanceState) -> bool {
-    is_shareable(read) && existing_bag.and_then(decode_look).is_none()
+/// look the car first had stays the one everyone sees. A car a client script tuned while the
+/// local player drives it (`tuned`) is written again when its look changed.
+pub fn should_publish(
+    existing_bag: Option<&[u8]>,
+    read: &VehicleAppearanceState,
+    tuned: bool,
+) -> bool {
+    if !is_shareable(read) {
+        return false;
+    }
+    match existing_bag.and_then(decode_look) {
+        None => true,
+        Some(shared) => tuned && shared != *read,
+    }
+}
+
+/// Cars a client script changed the look of (preset or parts), by script handle.
+static TUNED: std::sync::Mutex<Vec<[u64; 2]>> = std::sync::Mutex::new(Vec::new());
+
+/// Called after a client script's native call went through: keeps the cars whose look a script
+/// changed (first two slots the car's handle).
+pub fn note_script_call(hash: u64, packed: &[u64]) {
+    use crate::native_hashes as nh;
+    if packed.len() < 2
+        || !matches!(
+            hash,
+            nh::APPLY_VEHICLE_PRESET_BY_HASH
+                | nh::ADD_VEHICLE_CUSTOM_ITEM
+                | nh::REMOVE_VEHICLE_CUSTOM_ITEM
+        )
+    {
+        return;
+    }
+    let guid = [packed[0], packed[1]];
+    let mut tuned = TUNED.lock().unwrap_or_else(|e| e.into_inner());
+    if !tuned.contains(&guid) {
+        if tuned.len() >= 64 {
+            tuned.remove(0);
+        }
+        tuned.push(guid);
+    }
+}
+
+/// Whether a script tuned this car since the last ask; forgets it.
+pub fn take_tuned(guid: NativeGuid) -> bool {
+    let mut tuned = TUNED.lock().unwrap_or_else(|e| e.into_inner());
+    let before = tuned.len();
+    tuned.retain(|g| *g != guid.0);
+    tuned.len() != before
 }
 
 /// Puts a look diff on a car with the game's own appearance natives. Returns the calls made.
@@ -118,13 +164,39 @@ mod tests {
     fn only_the_first_real_look_is_published() {
         let real = VehicleAppearanceState::canonical(0x1234, vec![]);
         let unread = VehicleAppearanceState::canonical(0, vec![]);
-        assert!(should_publish(None, &real));
-        assert!(!should_publish(None, &unread));
+        assert!(should_publish(None, &real, false));
+        assert!(!should_publish(None, &unread, false));
         let written = encode_look(&real);
         let other = VehicleAppearanceState::canonical(0x9999, vec![4]);
-        assert!(!should_publish(Some(&written), &other));
+        assert!(!should_publish(Some(&written), &other, false));
         // A broken value someone else left does not block the real look.
-        assert!(should_publish(Some(&[0xFF]), &real));
+        assert!(should_publish(Some(&[0xFF]), &real, false));
+    }
+
+    #[test]
+    fn a_car_tuned_by_a_script_shares_its_new_look() {
+        use crate::native_hashes::{
+            ADD_VEHICLE_CUSTOM_ITEM, REMOVE_VEHICLE_CUSTOM_ITEM, SET_VEHICLE_LIGHTS,
+        };
+        let first = VehicleAppearanceState::canonical(0x1234, vec![]);
+        let tuned = VehicleAppearanceState::canonical(0x1234, vec![7]);
+        let written = encode_look(&first);
+        assert!(should_publish(Some(&written), &tuned, true));
+        // Same look as shared, or nothing readable: nothing to write.
+        assert!(!should_publish(Some(&written), &first, true));
+        let unread = VehicleAppearanceState::canonical(0, vec![]);
+        assert!(!should_publish(Some(&written), &unread, true));
+        // Only look calls mark a car, and asking forgets it.
+        let car = NativeGuid([0x7001, 0x7002]);
+        note_script_call(SET_VEHICLE_LIGHTS, &[0x7001, 0x7002, 1]);
+        assert!(!take_tuned(car));
+        note_script_call(ADD_VEHICLE_CUSTOM_ITEM, &[0x7001, 0x7002, 7]);
+        note_script_call(ADD_VEHICLE_CUSTOM_ITEM, &[0x7001, 0x7002, 8]);
+        assert!(take_tuned(car));
+        assert!(!take_tuned(car));
+        note_script_call(REMOVE_VEHICLE_CUSTOM_ITEM, &[0x7001, 0x7002, 7]);
+        assert!(take_tuned(car));
+        assert!(!take_tuned(car));
     }
 
     #[test]

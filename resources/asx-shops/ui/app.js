@@ -10,6 +10,12 @@
   const $ = (id) => document.getElementById(id);
   const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 
+  function asList(value) {
+    if (Array.isArray(value)) return value;
+    if (value && typeof value === "object") return Object.values(value);
+    return [];
+  }
+
   function post(callback, payload) {
     const envelope = { callback: callback, reqId: reqId++, payload: payload || {} };
     if (window.parent && window.parent !== window) {
@@ -105,7 +111,7 @@
     $("company-name").textContent = data.company || "";
     setBalances(data.cash, data.bank);
     const list = $("items");
-    list.replaceChildren(...(data.items || []).map(card));
+    list.replaceChildren(...asList(data.items).map(card));
     $("screen").classList.remove("hidden");
   }
 

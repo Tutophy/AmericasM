@@ -14,6 +14,7 @@ workspace = true
 americasm-proto.workspace = true
 lewton.workspace = true
 opus-pure.workspace = true
+symphonia.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

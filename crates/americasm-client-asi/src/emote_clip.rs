@@ -8,7 +8,7 @@
 //!
 //! Every call runs on the main script tick thread.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::discovery::{ResolvedExtendedSync, is_readable_range};
@@ -74,7 +74,41 @@ struct Pending {
     set: u32,
     clip: u32,
     flags: u32,
+    blend_in: f32,
+    requests: u16,
     since: Instant,
+}
+
+impl Pending {
+    fn can_request(&self, now: Instant) -> bool {
+        self.requests < 300 && now.saturating_duration_since(self.since) < READY_TIMEOUT
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn task_anim_request_stops_at_either_bound() {
+    let since = Instant::now();
+    let mut pending = Pending {
+        set: 1,
+        clip: 2,
+        flags: 0,
+        blend_in: 4.0,
+        requests: 1,
+        since,
+    };
+    assert!(pending.can_request(since));
+    assert!(!pending.can_request(since + Duration::from_secs(5)));
+    pending.requests = 300;
+    assert!(!pending.can_request(since + Duration::from_millis(5)));
+}
+
+pub(crate) struct ClipRequest {
+    pub set: u32,
+    pub clip: u32,
+    pub flags: u32,
+    pub blend_in: f32,
+    pub task: Option<Weak<()>>,
 }
 
 struct Slot {
@@ -83,6 +117,7 @@ struct Slot {
     /// Ped the slot belongs to; 0 when free.
     ped: usize,
     pending: Option<Pending>,
+    task: Option<Weak<()>>,
     playing: bool,
 }
 
@@ -136,6 +171,7 @@ impl Pool {
             }),
             ped,
             pending: None,
+            task: None,
             playing: false,
         });
         self.slots.last_mut()
@@ -144,6 +180,7 @@ impl Pool {
 
 unsafe fn stop_slot(fns: &ClipFns, slot: &mut Slot) {
     slot.pending = None;
+    slot.task = None;
     if slot.playing || helper_has_clip(&slot.helper) {
         // SAFETY: constructed helper, script tick thread.
         let stop: HelperFn = unsafe { std::mem::transmute(fns.stop) };
@@ -166,6 +203,30 @@ pub unsafe fn play(
     flags: u32,
     now: Instant,
 ) -> bool {
+    let request = ClipRequest {
+        set,
+        clip,
+        flags,
+        blend_in: BLEND_IN,
+        task: None,
+    };
+    unsafe { request_clip(base, ext, ped, request, now) }
+}
+
+pub(crate) unsafe fn request_clip(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped: usize,
+    request: ClipRequest,
+    now: Instant,
+) -> bool {
+    let ClipRequest {
+        set,
+        clip,
+        flags,
+        blend_in,
+        task,
+    } = request;
     if !is_plausible_user_ptr(ped) || set == 0 || clip == 0 {
         return false;
     }
@@ -191,10 +252,13 @@ pub unsafe fn play(
             REQUEST_TAG,
         )
     };
+    slot.task = task;
     slot.pending = Some(Pending {
         set,
         clip,
         flags,
+        blend_in,
+        requests: 1,
         since: now,
     });
     true
@@ -259,9 +323,31 @@ pub unsafe fn tick(now: Instant) {
         )
     };
     for slot in pool.slots.iter_mut().filter(|s| s.ped != 0) {
-        if let Some(p) = slot.pending.as_ref() {
+        if slot
+            .task
+            .as_ref()
+            .is_some_and(|task| task.strong_count() == 0)
+        {
+            unsafe { stop_slot(&fns, slot) };
+            continue;
+        }
+        if let Some(p) = slot.pending.as_mut() {
             let (set, clip, flags) = (p.set, p.clip, p.flags);
+            let blend_in = p.blend_in;
             let waited = now.saturating_duration_since(p.since);
+            if !p.can_request(now) {
+                slot.pending = None;
+                slot.task = None;
+                crate::diag_log::log(
+                    "emote_clip_timeout",
+                    &format!(
+                        "set=0x{set:08X} clip=0x{clip:08X} waited_ms={}",
+                        waited.as_millis()
+                    ),
+                );
+                continue;
+            }
+            p.requests += 1;
             // The engine re-requests every tick while it waits; same set on the same block.
             unsafe {
                 request(
@@ -272,7 +358,7 @@ pub unsafe fn tick(now: Instant) {
                     REQUEST_TAG,
                 )
             };
-            let is_ready = unsafe { ready(slot.req.handle) } != 0;
+            let is_ready = !slot.req.handle.is_null() && unsafe { ready(slot.req.handle) } != 0;
             if is_ready {
                 slot.pending = None;
                 let ret = unsafe {
@@ -281,7 +367,7 @@ pub unsafe fn tick(now: Instant) {
                         slot.ped as *mut u8,
                         &set,
                         &clip,
-                        BLEND_IN,
+                        blend_in,
                         BLEND_OUT,
                         flags,
                         0,
@@ -289,19 +375,13 @@ pub unsafe fn tick(now: Instant) {
                     )
                 };
                 slot.playing = ret != 0;
+                if !slot.playing {
+                    slot.task = None;
+                }
                 crate::diag_log::log(
                     "emote_clip_start",
                     &format!(
                         "set=0x{set:08X} clip=0x{clip:08X} flags=0x{flags:X} ready_ms={} ret={ret}",
-                        waited.as_millis()
-                    ),
-                );
-            } else if waited >= READY_TIMEOUT {
-                slot.pending = None;
-                crate::diag_log::log(
-                    "emote_clip_timeout",
-                    &format!(
-                        "set=0x{set:08X} clip=0x{clip:08X} waited_ms={}",
                         waited.as_millis()
                     ),
                 );
@@ -313,6 +393,7 @@ pub unsafe fn tick(now: Instant) {
                 unsafe { update(slot.helper.0.as_mut_ptr()) };
             } else {
                 slot.playing = false;
+                slot.task = None;
             }
         }
     }

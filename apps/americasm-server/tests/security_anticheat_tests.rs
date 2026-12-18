@@ -881,6 +881,34 @@ fn exploit_payload_envelope_and_state_bag_policy_validators_block_all_forgery_ve
         ),
         Err(StateBagViolation::UnownedEntityWrite { sender: p1 })
     );
+    // The car's owner shares its radio (issue #163). By ownership alone a rider may not; the
+    // server lets riders write `entity:radio` through its own seat check.
+    assert!(
+        validate_state_bag_write_policy(
+            p1,
+            false,
+            BagTarget::Entity(NetEntityId(5)),
+            "entity:radio",
+            Some(p1)
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        validate_state_bag_write_policy(
+            p1,
+            false,
+            BagTarget::Entity(NetEntityId(5)),
+            "entity:radio",
+            Some(p2)
+        ),
+        Err(StateBagViolation::UnownedEntityWrite { sender: p1 })
+    );
+    assert_eq!(
+        validate_state_bag_write_policy(p1, false, BagTarget::Player(p1), "entity:radio", None),
+        Err(StateBagViolation::ServerOnlyKey {
+            key: "entity:radio".to_owned()
+        })
+    );
     assert!(validate_state_bag_write_policy(p1, true, BagTarget::Global, "world_weather", None).is_ok());
 }
 

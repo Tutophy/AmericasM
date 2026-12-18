@@ -12,6 +12,10 @@ use std::ptr;
 
 use crate::discovery::{ResolvedMetaPedWardrobe, is_readable_range};
 
+mod body_parts;
+pub use body_parts::BodyParts;
+pub(crate) use body_parts::{PARTS, body_parts, part_settings};
+
 // ---------------------------------------------------------------------------
 // Clean-room RAGE9 hashing primitives (MurmurHash3_x64_128 low 64 & joaat32)
 // ---------------------------------------------------------------------------
@@ -1979,6 +1983,7 @@ pub struct BodyShapeSliders {
     pub muscle: Option<f32>,
     pub hip: Option<f32>,
     pub shoulder: Option<f32>,
+    pub parts: BodyParts,
 }
 
 impl BodyShapeSliders {
@@ -1989,6 +1994,7 @@ impl BodyShapeSliders {
             || self.muscle.and_then(clamp_body_slider).is_some()
             || self.hip.and_then(clamp_body_slider).is_some()
             || self.shoulder.and_then(clamp_body_slider).is_some()
+            || self.parts.iter().any(Option::is_some)
     }
 
     /// Expands the high-level sliders into `(control_id, clamped_value)` pairs for
@@ -2033,6 +2039,7 @@ impl BodyShapeSliders {
         if let Some(v) = self.shoulder.and_then(clamp_body_slider) {
             pairs.push((CTRL_SHOULDER_MUSCLE, v));
         }
+        body_parts::override_parts(&mut pairs, &self.parts);
         pairs
     }
 }
@@ -2723,6 +2730,7 @@ impl WardrobeRequest {
                 muscle: draft.body_muscle.and_then(clamp_body_slider),
                 hip: draft.body_hip.and_then(clamp_body_slider),
                 shoulder: draft.body_shoulder.and_then(clamp_body_slider),
+                parts: body_parts(draft.ped_model, &draft.body_settings()),
             },
             player_head: is_player_base_model(draft.ped_model),
         }
@@ -3811,6 +3819,7 @@ mod tests {
             muscle: Some(f32::NAN),
             hip: Some(0.4),
             shoulder: Some(f32::INFINITY),
+            ..Default::default()
         };
         let pairs = s.to_control_pairs();
         assert!(pairs.contains(&(CTRL_CHEST_FAT_MORE, 1.5)));
@@ -4234,6 +4243,66 @@ mod tests {
         );
         // The female armour layers are part of the always-stripped preset layers.
         assert!(BASE_OUTFIT_LAYER_CATEGORIES.contains(&0x2385_8DCE));
+    }
+
+    #[test]
+    fn creator_body_settings_override_only_the_selected_controls_after_rejoin() {
+        let saved = americasm_proto::CharacterAppearance {
+            ped_model: crate::overlay_ui::DEFAULT_RP_PED_MODEL,
+            pants_texture: encode_body_slider_u8(Some(0.5)),
+            settings: americasm_proto::AppearanceSetting::list_from_text(
+                "0:300,2:0,5:-200,6:100,7:600,8:-400,9:800,35:1000,256:2",
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        let app = crate::world_sync::parse_appearance_state_bag_json(&saved.to_state_bag_json())
+            .expect("replicated Creator appearance");
+        assert_eq!(app.settings, saved.settings);
+        let pairs = crate::world_sync::parsed_appearance_to_wardrobe_request(&app)
+            .body_shape
+            .to_control_pairs();
+        for expected in [
+            (CTRL_CHEST_MUSCLE, 0.3),
+            (CTRL_BELLY_MUSCLE, 0.5),
+            (CTRL_BICEPS, 0.0),
+            (CTRL_BACK_MUSCLE, 0.5),
+            (CTRL_HIP_FAT_MORE, 0.0),
+            (CTRL_HIP_FAT_LESS, 0.2),
+            (CTRL_HIP_WIDTH, 0.1),
+            (0x5A50_2AE2, 0.6),
+            (0x525A_6395, 0.0),
+            (0x7636_CA63, 0.4),
+            (CTRL_THIGH_MUSCLE, 0.8),
+        ] {
+            assert!(pairs.contains(&expected), "missing {expected:?} in {pairs:?}");
+        }
+        assert_eq!(pairs.len(), 11, "no duplicates or unverified control ids");
+    }
+
+    #[test]
+    fn creator_body_settings_alone_schedule_the_same_controls_for_preview_and_rejoin() {
+        for &(_, ped_model) in crate::overlay_ui::RP_PED_PRESETS {
+            let mut draft = crate::overlay_ui::CreatorAppearanceDraft {
+                ped_model,
+                ..Default::default()
+            };
+            draft.step_body_part(7, 3);
+            let preview = WardrobeRequest::from_draft(&draft);
+            assert!(preview.body_shape.has_any());
+            assert_eq!(preview.body_shape.to_control_pairs(), [(0x5A50_2AE2, 0.3)]);
+            let saved = americasm_proto::CharacterAppearance {
+                ped_model,
+                settings: draft.body_settings(),
+                ..Default::default()
+            };
+            let parsed = crate::world_sync::parse_appearance_state_bag_json(
+                &saved.to_state_bag_json(),
+            )
+            .unwrap();
+            let remote = crate::world_sync::parsed_appearance_to_wardrobe_request(&parsed);
+            assert_eq!(remote.body_shape, preview.body_shape);
+        }
     }
 
     #[test]

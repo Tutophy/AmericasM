@@ -11,16 +11,16 @@ use std::mem::ManuallyDrop;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_CAP_STYLE_ROUND,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_PRESENT_OPTIONS_NONE,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
     D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapBrush, ID2D1DeviceContext, ID2D1Factory,
@@ -33,9 +33,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
-    IDWriteFactory5, IDWriteFontCollection, IDWriteTextFormat, IDWriteTextLayout,
-    IDWriteTextLayout1,
+    DWRITE_CONTAINER_TYPE_WOFF2, DWRITE_UNICODE_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFactory5,
+    IDWriteFontCollection, IDWriteFontFallback, IDWriteTextFormat, IDWriteTextFormat1,
+    IDWriteTextLayout, IDWriteTextLayout1,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -52,6 +53,14 @@ const FONT_REGULAR: &[u8] = include_bytes!("../../assets/launcher/Outfit-Regular
 const FONT_MEDIUM: &[u8] = include_bytes!("../../assets/launcher/Outfit-Medium.ttf");
 const FONT_SEMIBOLD: &[u8] = include_bytes!("../../assets/launcher/Outfit-SemiBold.ttf");
 const FONT_FAMILY: PCWSTR = w!("Outfit");
+/// Country flags (a color font) for the server list's language flags. The flag emoji's regional
+/// indicator letters fall back to it; every other character keeps the system's fallback.
+const FONT_FLAGS: &[u8] = include_bytes!("../../assets/launcher/twemoji-country-flags.woff2");
+/// The regional indicator letters a flag emoji is written with.
+const FLAG_LETTERS: DWRITE_UNICODE_RANGE = DWRITE_UNICODE_RANGE {
+    first: 0x1F1E6,
+    last: 0x1F1FF,
+};
 
 /// Straight-alpha sRGB color.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -289,6 +298,8 @@ pub struct Gfx {
     dwrite: IDWriteFactory,
     wic: IWICImagingFactory,
     fonts: Option<IDWriteFontCollection>,
+    /// Draws flag emoji with [`FONT_FLAGS`]; `None` leaves them to the system.
+    flag_fallback: Option<IDWriteFontFallback>,
     mono_family: HSTRING,
     hwnd_rt: Option<ID2D1HwndRenderTarget>,
     rt: Option<ID2D1RenderTarget>,
@@ -298,7 +309,7 @@ pub struct Gfx {
     formats: HashMap<(u32, Weight, bool), IDWriteTextFormat>,
     layouts: HashMap<LayoutKey, CachedLayout>,
     images: Vec<Image>,
-    /// Tiled blue-ish noise that breaks up 8-bit banding in large dark gradients.
+    /// Tiled blue-ish noise that breaks up 8-bit banding in large dark fills.
     noise: Option<ImageId>,
     noise_brush: Option<ID2D1BitmapBrush>,
     frame: u64,
@@ -326,6 +337,7 @@ impl Gfx {
                 None,
             )?;
             let fonts = load_ui_font(&dwrite).ok();
+            let flag_fallback = load_flag_fallback(&dwrite).ok();
             let mono_family = if system_has_family(&dwrite, "Cascadia Mono") {
                 HSTRING::from("Cascadia Mono")
             } else {
@@ -336,6 +348,7 @@ impl Gfx {
                 dwrite,
                 wic,
                 fonts,
+                flag_fallback,
                 mono_family,
                 hwnd_rt: None,
                 rt: None,
@@ -623,7 +636,7 @@ impl Gfx {
             unsafe {
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy },
+                        point: Vector2 { x: cx, y: cy },
                         radiusX: radius,
                         radiusY: radius,
                     },
@@ -640,7 +653,7 @@ impl Gfx {
             unsafe {
                 rt.DrawEllipse(
                     &D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy },
+                        point: Vector2 { x: cx, y: cy },
                         radiusX: radius,
                         radiusY: radius,
                     },
@@ -659,8 +672,8 @@ impl Gfx {
         {
             unsafe {
                 rt.DrawLine(
-                    Vector2 { X: x0, Y: y0 },
-                    Vector2 { X: x1, Y: y1 },
+                    Vector2 { x: x0, y: y0 },
+                    Vector2 { x: x1, y: y1 },
                     &b,
                     width,
                     &round,
@@ -678,13 +691,13 @@ impl Gfx {
             let sink = geom.Open().ok()?;
             sink.BeginFigure(
                 Vector2 {
-                    X: pts[0].0,
-                    Y: pts[0].1,
+                    x: pts[0].0,
+                    y: pts[0].1,
                 },
                 D2D1_FIGURE_BEGIN_FILLED,
             );
             for p in &pts[1..] {
-                sink.AddLine(Vector2 { X: p.0, Y: p.1 });
+                sink.AddLine(Vector2 { x: p.0, y: p.1 });
             }
             sink.EndFigure(if closed {
                 D2D1_FIGURE_END_CLOSED
@@ -726,58 +739,6 @@ impl Gfx {
         }
     }
 
-    /// Fills `r` with a linear gradient from `(x0,y0)` to `(x1,y1)` through `stops`.
-    pub fn gradient(
-        &mut self,
-        r: R,
-        radius: f32,
-        from: (f32, f32),
-        to: (f32, f32),
-        stops: &[(f32, C)],
-    ) {
-        let Some(rt) = &self.rt else { return };
-        let alpha = self.alpha;
-        let stops: Vec<D2D1_GRADIENT_STOP> = stops
-            .iter()
-            .map(|(p, c)| D2D1_GRADIENT_STOP {
-                position: *p,
-                color: c.d2d(alpha),
-            })
-            .collect();
-        unsafe {
-            let Ok(coll) =
-                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            else {
-                return;
-            };
-            let Ok(brush) = rt.CreateLinearGradientBrush(
-                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2 {
-                        X: from.0,
-                        Y: from.1,
-                    },
-                    endPoint: Vector2 { X: to.0, Y: to.1 },
-                },
-                None,
-                &coll,
-            ) else {
-                return;
-            };
-            if radius > 0.0 {
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: r.d2d(),
-                        radiusX: radius,
-                        radiusY: radius,
-                    },
-                    &brush,
-                );
-            } else {
-                rt.FillRectangle(&r.d2d(), &brush);
-            }
-        }
-    }
-
     fn format(&mut self, size: f32, weight: Weight, mono: bool) -> Option<IDWriteTextFormat> {
         let key = ((size * 100.0) as u32, weight, mono);
         if let Some(f) = self.formats.get(&key) {
@@ -816,6 +777,11 @@ impl Gfx {
                 )
             }
             .ok()?;
+            if let Some(fallback) = &self.flag_fallback
+                && let Ok(fmt1) = fmt.cast::<IDWriteTextFormat1>()
+            {
+                let _ = fmt1.SetFontFallback(fallback);
+            }
             self.formats.insert(key, fmt.clone());
             Some(fmt)
         }
@@ -913,7 +879,7 @@ impl Gfx {
         {
             unsafe {
                 rt.DrawTextLayout(
-                    Vector2 { X: r.x, Y: r.y },
+                    Vector2 { x: r.x, y: r.y },
                     &layout,
                     &b,
                     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
@@ -1098,12 +1064,12 @@ impl Gfx {
             // One noise texel per physical pixel at any DPI.
             let k = 96.0 / self.dpi.max(1.0);
             brush.SetTransform(&Matrix3x2 {
-                M11: k,
-                M12: 0.0,
-                M21: 0.0,
-                M22: k,
-                M31: 0.0,
-                M32: 0.0,
+                m11: k,
+                m12: 0.0,
+                m21: 0.0,
+                m22: k,
+                m31: 0.0,
+                m32: 0.0,
             });
             brush.SetOpacity(strength * self.alpha);
             rt.FillRectangle(&r.d2d(), brush);
@@ -1205,6 +1171,54 @@ fn load_ui_font(dwrite: &IDWriteFactory) -> Result<IDWriteFontCollection> {
         let set = builder.CreateFontSet()?;
         let coll = f5.CreateFontCollectionFromFontSet(&set)?;
         coll.cast()
+    }
+}
+
+/// The system's font fallback with flag emoji drawn from [`FONT_FLAGS`] first.
+fn load_flag_fallback(dwrite: &IDWriteFactory) -> Result<IDWriteFontFallback> {
+    unsafe {
+        let f5: IDWriteFactory5 = dwrite.cast()?;
+        let stream = f5.UnpackFontFile(
+            DWRITE_CONTAINER_TYPE_WOFF2,
+            FONT_FLAGS.as_ptr().cast(),
+            FONT_FLAGS.len() as u32,
+        )?;
+        let size = stream.GetFileSize()?;
+        let mut start: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut context: *mut std::ffi::c_void = std::ptr::null_mut();
+        stream.ReadFileFragment(&mut start, 0, size, &mut context)?;
+        // SAFETY: the stream gave `size` readable bytes at `start` until the release below.
+        let unpacked = std::slice::from_raw_parts(start.cast::<u8>(), size as usize).to_vec();
+        stream.ReleaseFileFragment(context);
+
+        let loader = f5.CreateInMemoryFontFileLoader()?;
+        f5.RegisterFontFileLoader(&loader)?;
+        // Without an owner the loader keeps its own copy of the bytes.
+        let file = loader.CreateInMemoryFontFileReference(
+            &f5,
+            unpacked.as_ptr().cast(),
+            unpacked.len() as u32,
+            None::<&windows::core::IUnknown>,
+        )?;
+        let builder = f5.CreateFontSetBuilder()?;
+        builder.AddFontFile(&file)?;
+        let coll = f5.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?;
+        // The family as the font names itself.
+        let names = coll.GetFontFamily(0)?.GetFamilyNames()?;
+        let mut family = vec![0u16; names.GetStringLength(0)? as usize + 1];
+        names.GetString(0, &mut family)?;
+
+        let fallback = f5.CreateFontFallbackBuilder()?;
+        fallback.AddMapping(
+            &[FLAG_LETTERS],
+            &[family.as_ptr()],
+            &coll,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            1.0,
+        )?;
+        fallback.AddMappings(&f5.GetSystemFontFallback()?)?;
+        fallback.CreateFontFallback()
     }
 }
 

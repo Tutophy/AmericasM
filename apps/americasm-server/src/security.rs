@@ -866,7 +866,8 @@ pub enum StateBagViolation {
 ///
 /// Non-admin clients may NEVER write `Global`, another player's bag, an entity they do not own,
 /// or any key outside the strict server allowlist (`player:anim`, `player:voice_mode`,
-/// `player:custom:<suffix>`, `entity:anim`, `entity:lights`, `entity:look`, `entity:custom:<suffix>`).
+/// `player:custom:<suffix>`, `entity:anim`, `entity:lights`, `entity:look`, `entity:radio`,
+/// `entity:custom:<suffix>`).
 pub fn validate_state_bag_write_policy(
     sender: PlayerId,
     is_admin: bool,

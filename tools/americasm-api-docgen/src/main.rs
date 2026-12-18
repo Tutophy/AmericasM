@@ -52,6 +52,7 @@ const CHECKED_FILES: &[&str] = &[
     "americasm_natives.lua",
     "americasm_named_natives.lua",
     "americasm.d.ts",
+    "americasm-api.json",
 ];
 
 /// Files copied to `--sdk-dir`.

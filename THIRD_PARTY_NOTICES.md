@@ -42,7 +42,7 @@ SOFTWARE.
 
 - **Repository:** https://github.com/letilav0/VISE
 - **License:** MIT License
-- **Used for:** the fuel-tank layout and native behaviour described in VISE's `docs/re-deep/vehicle-physics-controls-1.0.2.1.md` (the getter sums every tank; the fraction setter rejects values outside 0..1; the minimum-fraction setter clamps and 1.0 keeps the tank full), which set the parameter types and the percent clamping of `GetVehicleFuelLevel`, `SetVehicleFuelLevel` and `SetVehicleMinFuelLevel`. No code from VISE is included.
+- **Used for:** the fuel-tank layout and native behaviour described in VISE's `docs/re-deep/vehicle-physics-controls-1.0.2.1.md` (the getter sums every tank; the fraction setter rejects values outside 0..1; the minimum-fraction setter clamps and 1.0 keeps the tank full), which set the parameter types and the percent clamping of `GetVehicleFuelLevel`, `SetVehicleFuelLevel` and `SetVehicleMinFuelLevel`. Also the names, hashes and argument layouts of the car radio natives in `crates/americasm-client-asi/src/vehicle_radio.rs` (VISE's `docs/re-deep/explosions-radio-weapons-1.0.2.1.md`: stations are 32-bit name hashes, and `"OFF"` names a radio that is off). No code from VISE is included.
 
 ```text
 MIT License
@@ -67,6 +67,58 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+---
+
+## c4k3ss/GTA-VI-Spotify-Radio
+
+- **Repository:** https://github.com/c4k3ss/GTA-VI-Spotify-Radio
+- **License:** MIT License
+- **Used for:**
+  - the layout of the game's radio object on build 1.0.2.1 (where the game keeps it, its vtable, and the offsets of the current station, the player's vehicle, the on flag and a station's name hash) that `crates/americasm-client-asi/src/game_radio.rs` reads for `GetPlayerRadioState`;
+  - the server's station on the radio wheel (`SetCustomRadioStation`) in `crates/americasm-client-asi/src/custom_radio/`: copying an idle station onto the wheel, its wheel row and name through the game's row scan and text lookup, the song text helpers, the station's picture on the wheel (a texture slot of our own answered only to the wheel's lookups), and playing a stream through the game's wave player in place of the station's carrier song. `patch.rs`, `station.rs`, `icon.rs` and `mixer.rs` there are adapted from that project's `hook.rs`, `setup.rs`, `icon.rs`, `songs.rs` and `inject.rs`; the game addresses and offsets come from it.
+
+```text
+MIT License
+
+Copyright (c) 2026 c4k3ss
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## Symphonia
+
+- **Package:** symphonia 0.5.5 (Symphonia and its sub-crates)
+- **Source:** https://github.com/pdeljanov/Symphonia
+- **License:** Mozilla Public License 2.0 (MPL-2.0), https://www.mozilla.org/MPL/2.0/
+- **Used for:** decoding MP3, AAC and MP4 streams in `crates/americasm-voice/src/audio_stream.rs`.
+
+---
+
+## png
+
+- **Package:** png 0.17.16
+- **Source:** https://github.com/image-rs/image-png
+- **License:** MIT OR Apache-2.0
+- **Used for:** decoding and scaling the server radio station picture in `crates/americasm-client-asi/src/custom_radio/icon.rs`.
 
 ---
 
@@ -526,3 +578,35 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
+
+## Twemoji Country Flags font
+
+- **Repository:** https://github.com/talkjs/country-flag-emoji-polyfill
+- **License:** the font code is under the MIT License (Copyright (c) 2022 TalkJS). The flag art comes from Twemoji (https://github.com/twitter/twemoji) and is under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+- **Used for:** the country flags next to each server's language in the launcher's server list, from `apps/americasm-installer/assets/launcher/twemoji-country-flags.woff2`, embedded unchanged.
+
+```text
+MIT License
+
+Copyright (c) 2022 TalkJS
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+Flag art: Twemoji, Copyright 2019 Twitter, Inc and other contributors, licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/legalcode). The art is used unchanged.

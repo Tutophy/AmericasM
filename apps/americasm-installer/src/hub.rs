@@ -8,6 +8,7 @@
 
 pub mod alerts;
 pub mod catalog;
+pub mod language;
 pub mod media;
 pub mod news;
 pub mod preflight;
@@ -85,6 +86,9 @@ pub struct HubServerEntry {
     pub trust_anomaly_score_milli: Option<u16>,
     /// Optional 3.0 masterlist `trust.delta_manifest_bytes` hint (`None` if omitted).
     pub delta_manifest_bytes: Option<u64>,
+    /// The server's one language as the directory sends it (`sets locale`), normalized.
+    /// `None` is an international server.
+    pub locale: Option<String>,
 }
 
 impl HubServerEntry {
@@ -534,6 +538,7 @@ pub fn filter_hub_servers(
                 return true;
             }
             e.name.to_lowercase().contains(&q)
+                || crate::hub::language::search_matches_language(e.locale.as_deref(), &q)
                 || e.endpoint.to_ascii_lowercase().contains(&q)
                 || e.profile.to_ascii_lowercase().contains(&q)
                 || e.gamemode.to_lowercase().contains(&q)

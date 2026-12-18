@@ -213,6 +213,14 @@ impl CharacterStore {
                 reason: "valid ped_model hash is required".to_owned(),
             };
         }
+        if !americasm_proto::AppearanceSetting::list_is_valid(&req.appearance.settings) {
+            return CharacterResult {
+                accepted: false,
+                locked: false,
+                appearance: None,
+                reason: "a Creator setting is out of range".to_owned(),
+            };
+        }
 
         let mut appearance = req.appearance.clone();
         appearance.first_name = first.to_owned();
@@ -559,7 +567,8 @@ impl CharacterStore {
                     "    \"hat\": {},\n",
                     "    \"glasses\": {},\n",
                     "    \"undershirt\": {},\n",
-                    "    \"outfit\": {}\n",
+                    "    \"outfit\": {},\n",
+                    "    \"settings\": \"{}\"\n",
                     "  }}"
                 ),
                 escape_json(&rec.cta_id),
@@ -582,6 +591,7 @@ impl CharacterStore {
                 a.glasses,
                 a.undershirt,
                 a.outfit,
+                americasm_proto::AppearanceSetting::list_to_text(&a.settings),
             ));
         }
         out.push_str("\n]\n");
@@ -918,6 +928,11 @@ fn parse_characters_json(text: &str) -> Result<Vec<CharacterRecord>, String> {
             "outfit" => {
                 cur_app.outfit = parse_num::<u32>(&key, val)?;
             }
+            "settings" => {
+                cur_app.settings =
+                    americasm_proto::AppearanceSetting::list_from_text(&unquote_json(val))
+                        .ok_or_else(|| format!("bad value for settings: {val}"))?;
+            }
             _ => {}
         }
     }
@@ -990,6 +1005,7 @@ mod tests {
                 glasses: 0,
                 undershirt: 0,
                 outfit: 0,
+                settings: Vec::new(),
             },
         };
 
@@ -1143,6 +1159,32 @@ mod tests {
 
         let reloaded = CharacterStore::load_or_empty(&tmp);
         assert!(reloaded.get(cta).is_some());
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn creator_settings_are_checked_saved_and_reloaded() {
+        use americasm_proto::AppearanceSetting;
+        let tmp =
+            std::env::temp_dir().join(format!("larp_chars_settings_{}.json", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let mut store = CharacterStore::load_or_empty(&tmp);
+        let mut req = sample_request();
+        req.appearance.settings = vec![AppearanceSetting { key: 2, value: 1501 }];
+        let res = store.create_character("cta:a", &req);
+        assert!(!res.accepted && !res.locked, "{}", res.reason);
+
+        req.appearance.settings = vec![
+            AppearanceSetting { key: 2, value: -500 },
+            AppearanceSetting { key: 300, value: 7 },
+        ];
+        assert!(store.create_character("cta:a", &req).accepted);
+        store.save().expect("save");
+        let reloaded = CharacterStore::load_or_empty(&tmp);
+        assert_eq!(
+            reloaded.get("cta:a").expect("record").appearance.settings,
+            req.appearance.settings
+        );
         let _ = fs::remove_file(&tmp);
     }
 

@@ -16,7 +16,10 @@ use americasm::pause_ui::{
     pause_sp_tabs_enabled, pause_ui_hooks_enabled, plan_pause_scene_hides, story_hud_purge_active,
     story_hud_purge_enabled, sync_switches,
 };
-use americasm::runtime::{STORY_DENY_HASHES, sweep_story_blips_at, untag_ptr};
+use americasm::runtime::{
+    STORY_DENY_HASHES, STORY_RESTARTED_SCRIPT, refuse_script_thread, sweep_story_blips_at,
+    untag_ptr,
+};
 use americasm::{cta_mp_attach, cta_mp_connect, cta_mp_disconnect, cta_mp_status_json};
 use americasm_proto::{ClientTransport, SpDisableSwitches};
 
@@ -153,6 +156,30 @@ fn resolved_host_core_all_13_from_symbol_map() {
     assert_eq!(resolved.script_tick_call_site, 0x10_0000);
     assert_eq!(resolved.scr_create_thread, 0x10_0100);
     assert_eq!(resolved.sm_threads, 0x10_0c00);
+}
+
+/// Startup crash N5: while the world loaded, the main story script restarted 0xf024c932 over and
+/// over (each copy ended on its first run) until its script call stack overflowed. That script
+/// must be refused from boot whenever the main story script is let in, not only once the world is
+/// ready (when the story mission switch turns on).
+#[test]
+fn story_restarted_script_is_refused_from_boot_while_the_story_script_runs() {
+    assert_eq!(STORY_RESTARTED_SCRIPT, 0xf024_c932);
+    // Before the world is ready: story switch off, story script on.
+    assert!(refuse_script_thread(0xf024_c932, false, true, &[]));
+    // Only that script: the rest of the deny list still waits for the switch.
+    assert!(!refuse_script_thread(0x71bd_9cf7, false, true, &[]));
+    assert!(!refuse_script_thread(0x5b5e_effe, false, true, &[]));
+    assert!(!refuse_script_thread(0xb5dd_d565, false, true, &[]));
+    // Story script off and switch off: nothing is refused (as before).
+    assert!(!refuse_script_thread(0xf024_c932, false, false, &[]));
+    // Switch on: the whole list and the test list, as before.
+    for h in STORY_DENY_HASHES {
+        assert!(refuse_script_thread(*h, true, false, &[]));
+    }
+    assert!(refuse_script_thread(0x1234_5678, true, false, &[0x1234_5678]));
+    assert!(!refuse_script_thread(0x1234_5678, false, true, &[0x1234_5678]));
+    assert!(!refuse_script_thread(0xb5dd_d565, true, true, &[]));
 }
 
 #[test]
@@ -2732,7 +2759,7 @@ lib.progressBar({ label = "Brewing", duration = 1500, canCancel = true })
 lib.skillCheck({ "easy" }, { "E" })
 lib.notify({ title = "Shop", description = "Welcome", type = "success" })
 lib.showTextUI("Open Counter", { key = "E" })
-lib.inputDialog("Order", { { type = "number", label = "Qty", default = 1 } })
+GlobalState.v21_dialog_id = lib.inputDialog("Order", { { type = "number", label = "Qty", default = 1 } })
 "#,
     )
     .unwrap();
@@ -2779,6 +2806,10 @@ lib.inputDialog("Order", { { type = "number", label = "Qty", default = 1 } })
         out_msgs.iter().any(|m| m.contains("\"openInputDialog\"")),
         "lib.inputDialog must emit openInputDialog NUI payload"
     );
+    let Some(BagValue::Int(dialog_id)) = mgr.get_state_bag(BagTarget::Global, "v21_dialog_id")
+    else {
+        panic!("missing Order dialog id");
+    };
     assert!(mgr.nui().focus().has_focus);
     assert_eq!(mgr.nui().focus_owner(), Some("americasm-lib"));
 
@@ -2809,7 +2840,7 @@ lib.inputDialog("Order", { { type = "number", label = "Qty", default = 1 } })
 
     let f2 = mgr.poll_and_tick(
         t0 + Duration::from_millis(60),
-        players,
+        players.clone(),
         &bags,
         &[],
         Some(&lp),
@@ -2820,13 +2851,34 @@ lib.inputDialog("Order", { { type = "number", label = "Qty", default = 1 } })
         Some(BagValue::Int(12))
     );
 
-    // Unloading focus owner auto-releases focus & cursor and unmounts its frame cleanly.
+    assert_eq!(mgr.nui().focus_owner(), Some("v21-nui-app"));
     mgr.unload_resource("v21-nui-app");
+    assert_eq!(mgr.nui().mounted_frame_count(), 1);
+    assert_eq!(mgr.owned_handle_count("v21-nui-app"), 0);
+    assert_eq!(mgr.nui().focus_owner(), Some("americasm-lib"));
+    assert!(mgr.nui().focus().has_focus);
+    assert!(mgr.nui().focus().has_cursor);
+    assert!(!mgr.nui().focus().keep_input);
+
+    mgr.nui_mut()
+        .enqueue_inbound_callback(NuiCallbackRequest {
+            resource: "americasm-lib".to_owned(),
+            callback: "lib:inputCancel".to_owned(),
+            req_id: 13,
+            payload_json: format!(r#"{{"id":{dialog_id},"caller":"v21-nui-app"}}"#),
+        })
+        .unwrap();
+    let cancelled = mgr.poll_and_tick(
+        t0 + Duration::from_millis(120),
+        players,
+        &bags,
+        &[],
+        Some(&lp),
+    );
+    assert_eq!(cancelled.nui_callbacks_processed, 1);
     assert_eq!(mgr.nui().focus_owner(), None);
     assert!(!mgr.nui().focus().has_focus);
     assert!(!mgr.nui().focus().has_cursor);
-    assert_eq!(mgr.nui().mounted_frame_count(), 1);
-    assert_eq!(mgr.owned_handle_count("v21-nui-app"), 0);
 
     // Resize updates surface dimensions cleanly.
     mgr.resize_nui(1920, 1080);
@@ -2917,7 +2969,7 @@ fn v2_2_resolved_combat_vehicle_sync_group2_and_group3_aobs_present_and_graceful
         "veh_set_door_open",
         "veh_set_door_shut",
         "veh_door_set_open_ratio",
-        "veh_set_tyre_burst",
+        "veh_light_key_set",
         "veh_set_window_state",
         "veh_comp_lights_get",
         "veh_comp_siren_get",
@@ -2948,6 +3000,10 @@ fn v2_2_resolved_combat_vehicle_sync_group2_and_group3_aobs_present_and_graceful
     // Driver input sync (optional, outside the count).
     assert!(resolved.veh_control_read.is_some());
     assert!(resolved.veh_control_write.is_some());
+    // 4.0 dent sync (optional, outside the count).
+    assert!(resolved.deform_entity_root.is_some());
+    assert!(resolved.deform_ensure.is_some());
+    assert!(resolved.deform_set_points.is_some());
     // v10.3 weapon and health calls (optional, outside the count).
     assert!(resolved.ped_equip_weapon_request.is_some());
     assert!(resolved.ped_weapon_manager_get.is_some());
@@ -3430,6 +3486,7 @@ fn v2_3_appearance_json_metaped_guard_prop_meta_and_control_edge_suppression() {
         glasses: 0,
         undershirt: 0,
         outfit: 0xF1A3_2C07,
+        settings: Vec::new(),
     };
     let parsed = parse_appearance_state_bag_json(&app.to_state_bag_json())
         .expect("appearance JSON must parse cleanly");
@@ -3442,6 +3499,13 @@ fn v2_3_appearance_json_metaped_guard_prop_meta_and_control_edge_suppression() {
     assert_eq!(parsed.pants_drawable, 9);
     assert_eq!(parsed.shoes_drawable, 6);
     assert_eq!(parsed.accessories_drawable, 5);
+    assert!(parsed.settings.is_empty());
+    let mut with_settings = app.clone();
+    with_settings.settings = vec![americasm_proto::AppearanceSetting { key: 4, value: -120 }];
+    let parsed = parse_appearance_state_bag_json(&with_settings.to_state_bag_json())
+        .expect("appearance JSON with Creator settings must parse");
+    assert_eq!(parsed.settings, with_settings.settings);
+    assert_eq!(parsed.outfit, 0xF1A3_2C07);
     assert!(parse_appearance_state_bag_json("not json").is_none());
 
     // 2. MetaPed bounds check rejects malformed / non-MetaPed variation structs cleanly.

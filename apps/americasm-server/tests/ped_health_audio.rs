@@ -22,6 +22,19 @@ fn scaled(timeout: Duration) -> Duration {
     }
 }
 
+fn pump_step(
+    server: &mut Server,
+    clients: &mut [&mut ClientTransport],
+    audio: &mut [Vec<ScriptAudioCmd>],
+    now: Instant,
+) {
+    server.step(now);
+    for (i, c) in clients.iter_mut().enumerate() {
+        let _ = c.poll();
+        audio[i].extend(c.drain_script_audio());
+    }
+}
+
 /// Steps the server and polls every client until `done` holds or the time runs out.
 fn pump_until(
     server: &mut Server,
@@ -32,11 +45,7 @@ fn pump_until(
 ) -> bool {
     let deadline = Instant::now() + scaled(timeout);
     while Instant::now() < deadline {
-        server.step(Instant::now());
-        for (i, c) in clients.iter_mut().enumerate() {
-            let _ = c.poll();
-            audio[i].extend(c.drain_script_audio());
-        }
+        pump_step(server, clients, audio, Instant::now());
         if done(server, clients, audio) {
             return true;
         }
@@ -480,6 +489,8 @@ RegisterNetEvent("t:spam", function()
     for _ = 1, 15 do
         PlayPlayerSound(source, "sounds/ding.ogg")
     end
+    -- End marker on the same reliable lane as the plays.
+    StopAllPlayerSounds(source)
     GlobalState.spam_done = true
 end)
 "#;
@@ -554,18 +565,29 @@ fn audio_commands_reach_only_the_target_player() {
     );
     assert!(audio[1].is_empty(), "the other player gets nothing");
 
-    // At most 10 sounds a second for one player.
+    // The limit counts broadcast ticks. A slow host can advance fewer than one
+    // window in a wall-clock second, leaving the first play charged to this burst.
     audio[0].clear();
-    pump_for(&mut server, &mut [&mut alice, &mut bob], &mut audio, Duration::from_millis(1100));
-    send_cmd(&mut alice, "t:spam");
-    assert!(pump_until(
-        &mut server,
-        &mut [&mut alice, &mut bob],
-        &mut audio,
-        Duration::from_secs(2),
-        |srv, _, _| global_bool(srv, "spam_done") == Some(true),
-    ));
-    pump_for(&mut server, &mut [&mut alice, &mut bob], &mut audio, Duration::from_millis(300));
+    let mut clients = [&mut alice, &mut bob];
+    let start = server.stats().server_tick;
+    let window = server.config().tick_rate_hz;
+    for _ in 0..window {
+        let now = server.next_broadcast_at();
+        pump_step(&mut server, &mut clients, &mut audio, now);
+    }
+    assert_eq!(
+        server.stats().server_tick.wrapping_sub(start),
+        u32::from(window)
+    );
+    send_cmd(clients[0], "t:spam");
+    let deadline = Instant::now() + scaled(Duration::from_secs(2));
+    while !matches!(audio[0].last(), Some(ScriptAudioCmd::StopAll { .. })) {
+        assert!(Instant::now() < deadline, "missing end of audio burst");
+        let now = server.next_broadcast_at();
+        pump_step(&mut server, &mut clients, &mut audio, now);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(global_bool(&server, "spam_done"), Some(true));
     let plays = audio[0]
         .iter()
         .filter(|c| matches!(c, ScriptAudioCmd::Play { .. }))

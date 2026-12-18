@@ -438,6 +438,7 @@ fn nui_privacy_map() -> std::sync::MutexGuard<
 }
 
 enum PendingUiBridgeCmd {
+    ChatSuggestion(crate::command_palette::CommandKey, Option<String>),
     ToggleCommandPalette,
     SyncPaletteResourceCommands {
         resource: String,
@@ -570,6 +571,9 @@ impl SharedOverlayState {
         }
         for cmd in pending.ui_bridge_cmds.drain(..) {
             match cmd {
+                PendingUiBridgeCmd::ChatSuggestion(key, help) => {
+                    self.ui.command_catalog.update_chat_suggestion(key, help);
+                }
                 PendingUiBridgeCmd::ToggleCommandPalette => {
                     self.ui.toggle_command_palette();
                     flags_dirty = true;
@@ -888,6 +892,16 @@ pub fn configure_ui_storage_dir(data_mp_dir: &Path) {
 pub fn set_active_server_key(server_key: Option<&str>) {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.hud_layout.set_active_server(server_key);
+    }
+}
+
+pub(crate) fn update_chat_suggestion(resource: &str, command: &str, help: Option<&str>) {
+    let key = crate::command_palette::CommandKey::new(resource, command);
+    if !key.name.is_empty() {
+        enqueue_ui_bridge_cmd(PendingUiBridgeCmd::ChatSuggestion(
+            key,
+            help.map(|text| text.chars().take(256).collect()),
+        ));
     }
 }
 
@@ -3891,6 +3905,44 @@ mod nui_emergency_release_tests {
     }
 
     static OVERLAY_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn fivem_chat_messages_and_suggestions_use_the_overlay() {
+        use americasm_proto::PlayerId;
+        use americasm_scripting::{ScriptValue, encode_script_args};
+        use crate::command_palette::{PermissionSnapshot, suggest_for_chat_input};
+
+        let _serial = OVERLAY_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let mut manager = crate::client_resources::ClientResourceManager::new();
+        let message = ScriptValue::Map([("args".into(), ScriptValue::Array(vec![
+            ScriptValue::Str("Guide".into()), ScriptValue::Str("Welcome".into()),
+        ]))].into());
+        let payload = encode_script_args(&[message]).unwrap();
+        manager.dispatch_server_net_event(PlayerId(3), "chat:addMessage", &payload);
+        manager.dispatch_server_net_event(PlayerId::SERVER, "chat:addMessage", &payload);
+        let command = ScriptValue::Str("/example36".into());
+        manager.dispatch_server_net_event(PlayerId::SERVER, "chat:addSuggestion",
+            &encode_script_args(&[command.clone(), ScriptValue::Str("Test help".into())]).unwrap());
+        let suggestions = || {
+            let mut state = overlay_state_lock().lock().unwrap();
+            state.drain_messages();
+            suggest_for_chat_input(&state.ui.command_catalog, &PermissionSnapshot::player(),
+                &Default::default(), &Default::default(), "/example36", 5)
+        };
+        let shown = suggestions();
+        let lines = {
+            let mut state = overlay_state_lock().lock().unwrap();
+            let history = &mut state.ui.chat_history;
+            let previous = history.len();
+            history.retain(|line| line != "Guide: Welcome");
+            previous - history.len()
+        };
+        manager.dispatch_server_net_event(PlayerId::SERVER, "chat:removeSuggestion",
+            &encode_script_args(&[command]).unwrap());
+        assert_eq!(lines, 1);
+        assert!(shown.iter().any(|entry| entry.detail == "Test help"));
+        assert!(suggestions().is_empty());
+    }
 
     #[test]
     fn chat_and_toast_survive_a_busy_present_thread_once() {

@@ -42,6 +42,32 @@ fn roomy_config() -> LuaSandboxConfig {
     }
 }
 #[test]
+fn citizen_invoke_native_shares_the_client_binding_only() {
+    let (dir, bundle) = make_resource(
+        "citizen_native",
+        "citizen-native",
+        "assert(Citizen.InvokeNative == nil and InvokeNative == nil)",
+    );
+    let host = InMemoryHostApi::new();
+    LuaScriptRuntime::new(ScriptSide::Server, roomy_config())
+        .load_resource(&bundle, &host)
+        .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"citizen-native\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client.lua\"]\n",
+    ).unwrap();
+    fs::write(
+        dir.join("client.lua"),
+        "assert(type(Citizen.InvokeNative) == 'function' and Citizen.InvokeNative == InvokeNative)",
+    ).unwrap();
+    let client = ResourceBundle::load_from_dir(&dir).unwrap();
+    LuaScriptRuntime::new(ScriptSide::Client, roomy_config())
+        .load_resource(&client, &host)
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn sandbox_blocks_os_execute_io_debug_loadfile_dofile_and_package() {
     let (dir, bundle) = make_resource(
         "sandbox",
@@ -3156,6 +3182,54 @@ end, false)
     assert!(!host.is_player_ace_allowed(PlayerId(5), "command.kick"));
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn is_nui_focused_tracks_pending_grants_handback_and_emergency_release() {
+    let (dir, _) = make_resource(
+        "focus_guard",
+        "focus-guard",
+        r#"
+assert(not IsNuiFocused())
+SetNuiFocus(true, true)
+assert(IsNuiFocused())
+RegisterNUICallback("probe", function(data, cb)
+    if data.release then SetNuiFocus(false, false) end
+    cb({ focused = IsNuiFocused() })
+end)
+"#,
+    );
+    fs::write(
+        dir.join("resource.toml"),
+        r#"[resource]
+name = "focus-guard"
+version = "1.0.0"
+api_version = 2
+[capabilities]
+nui = true
+[scripts]
+client = ["server/main.lua"]
+"#,
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    host.acquire_nui_focus("selector");
+    host.acquire_nui_focus("focus-guard");
+    let mut probe = |payload| {
+        let (ok, reply) = rt
+            .dispatch_nui_callback(Some("focus-guard"), "probe", payload, &host)
+            .unwrap();
+        assert!(ok, "{reply}");
+        reply
+    };
+    assert_eq!(probe(r#"{"release":true}"#), r#"{"focused":true}"#);
+    assert_eq!(host.nui_focus_owner().as_deref(), Some("selector"));
+    host.release_nui_focus("selector");
+    assert_eq!(probe("{}"), r#"{"focused":false}"#);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -6490,6 +6564,7 @@ end)
                 heading: std::f32::consts::FRAC_PI_2,
                 speed: 12.5,
                 occupants: vec![(1, PlayerId(4)), (0, PlayerId(9))],
+                flags: None,
             }]
         } else {
             Vec::new()
@@ -6539,6 +6614,67 @@ end)
     assert_eq!(m.get("last"), Some(&ScriptValue::Int(0x100000 + 77)));
     assert_eq!(m.get("pool"), Some(&ScriptValue::Int(0)));
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn task_play_anim_keeps_local_clip_parameters_and_explicit_stops() {
+    use americasm_scripting::{ClientWorldOp, LocalPlayerSnapshot};
+    let (dir, _) = make_resource("task_anim", "task-anim", "");
+    let compat =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/americasm-compat-fivem");
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"task-anim\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"shared.lua\", \"compat.lua\", \"install.lua\", \"test.lua\"]\n",
+    ).unwrap();
+    for (from, to) in [
+        ("shared/compat.lua", "shared.lua"),
+        ("client/compat.lua", "compat.lua"),
+        ("client/install.lua", "install.lua"),
+    ] {
+        fs::copy(compat.join(from), dir.join(to)).unwrap();
+    }
+    fs::write(
+        dir.join("test.lua"),
+        r#"
+local ped = PlayerPedId()
+assert(not TaskPlayAnim(ped + 1, "other", "base", 4, -4, 500, 32))
+assert(TaskPlayAnim(ped, "wave@set", "base", 2.5, -4, 850, 49))
+assert(StopAnimTask(ped, "wave@set", "base", -4))
+assert(not TaskPlayAnim(ped, string.rep("a", 64), "base", 4, -4, 100, 1))
+assert(not TaskPlayAnim(ped, "bad name", "base", 4, -4, 100, 1))
+assert(not TaskPlayAnim(ped, "set", "base", 4, -4, -2, 1))
+assert(not TaskPlayAnim(ped, "set", "base", 4, -4, -1, 0x100000000))
+assert(TaskPlayAnim(ped, "0xD90B970A", "0xC6E5A1DB", 4, -8, -1, 0x208000))
+assert(ClearPedTasks(ped))
+"#,
+    )
+    .unwrap();
+    let host = InMemoryHostApi::new();
+    let mut runtime = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    runtime.sync_local_player_snapshot(LocalPlayerSnapshot {
+        player_id: PlayerId(7),
+        ..LocalPlayerSnapshot::default()
+    });
+    runtime
+        .load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+    let ops = host.drain_client_world_ops();
+    assert_eq!(ops.len(), 4);
+    assert_eq!(
+        ops[0],
+        ClientWorldOp::PlayTaskAnim(americasm_proto::facet::PedAnim {
+            dict: "wave@set".into(),
+            clip: "base".into(),
+            flags: 49,
+            duration_ms: 850,
+            blend_in: 2.5,
+        })
+    );
+    assert!(matches!(ops[1], ClientWorldOp::StopEmote));
+    assert!(matches!(&ops[2], ClientWorldOp::PlayTaskAnim(anim)
+        if anim.duration_ms == -1 && anim.dict == "0xD90B970A" && anim.clip == "0xC6E5A1DB"));
+    assert!(matches!(ops[3], ClientWorldOp::StopEmote));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -6907,6 +7043,7 @@ end)
             heading: 0.0,
             speed: 5.0,
             occupants: vec![(0, PlayerId(7)), (1, PlayerId(8))],
+            flags: None,
         }],
         ..LocalPlayerSnapshot::default()
     };
@@ -7004,6 +7141,8 @@ fn compat_fivem_named_natives_call_the_game_with_fivem_style_arguments() {
     const GET_FORCED_WEATHER: u64 = 0x0A2C_87B3_22A9_F541;
     const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
     const SMASH_VEHICLE_WINDOW: u64 = 0x6E20_D1C3_6CF3_23AE;
+    const ADD_VEHICLE_CUSTOM_ITEM: u64 = 0xF8D9_720A_B963_3C40;
+    const REMOVE_VEHICLE_CUSTOM_ITEM: u64 = 0xBAF4_5734_DD93_7C4E;
     const CUT_GAMEPLAY_CAM_TO_RELATIVE: u64 = 0x19A2_2EB7_9460_2C16;
     const GET_GAMEPLAY_CAM_RELATIVE_PITCH: u64 = 0x57FC_07D8_6655_2144;
     const IS_VEHICLE_TYRE_BURST: u64 = 0x0522_993D_5719_2214;
@@ -7049,6 +7188,8 @@ exports("probe", function()
     SetPedIntoVehicle(PlayerPedId(), parked, -1)
     SetPedIntoVehicle(9, parked, 0)
     SmashVehicleWindow(parked, 2)
+    AddVehicleCustomItem(parked, 0x12345678)
+    RemoveVehicleCustomItem(parked, 0x12345678)
     SetGameplayCamRelativeHeading(30)
     local camPitchDeg = GetGameplayCamRelativePitch()
     local burst = IsVehicleTyreBurst(GetVehiclePedIsIn(PlayerPedId(), false), 1, false)
@@ -7122,6 +7263,7 @@ end)
             heading: 0.0,
             speed: 0.0,
             occupants: vec![(-1, PlayerId(4))],
+            flags: None,
         }],
         ..LocalPlayerSnapshot::default()
     };
@@ -7217,6 +7359,20 @@ end)
         vec![vec![NativeArg::Handle([0x55, 0x66]), NativeArg::Int(2)]]
     );
     let parked = NativeArg::Handle([0x55, 0x66]);
+    assert_eq!(
+        args_of(ADD_VEHICLE_CUSTOM_ITEM),
+        vec![vec![
+            parked.clone(),
+            NativeArg::Int(0x1234_5678)
+        ]]
+    );
+    assert_eq!(
+        args_of(REMOVE_VEHICLE_CUSTOM_ITEM),
+        vec![vec![
+            parked.clone(),
+            NativeArg::Int(0x1234_5678)
+        ]]
+    );
     assert_eq!(
         args_of(GET_PETROL_CAPACITY_AND_LEVEL)[0],
         vec![parked.clone(), NativeArg::OutFloat, NativeArg::OutFloat]
@@ -7520,6 +7676,67 @@ end)
     assert_eq!(get("walkerCar"), ScriptValue::Int(0));
     assert_eq!(get("driver"), ScriptValue::Int(3));
     assert_eq!(get("known"), ScriptValue::Int(2));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vehicle_state_reports_lights_indicators_engine_and_seatbelt() {
+    use americasm_proto::vehicle_flags as f;
+    use americasm_scripting::ScriptVehicle;
+
+    let (dir, bundle) = make_resource(
+        "dash_state",
+        "dash",
+        r#"
+exports("probe", function()
+    local a, b = GetVehicleState(7), GetVehicleState(8)
+    return {
+        lights = a.lights, left = a.indicators.left, right = a.indicators.right,
+        engine = a.engine_on,
+        bLights = b.lights == nil, bInd = b.indicators == nil, bEngine = b.engine_on == nil,
+        gear = a.gear == nil,
+        belt3 = GetPlayerSeatbelt(3), belt4 = GetPlayerSeatbelt(4),
+    }
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.sync_world_vehicles(vec![
+        ScriptVehicle {
+            net_id: 7,
+            flags: Some(f::HEADLIGHTS | f::HIGHBEAMS | f::INDICATOR_RIGHT | f::ENGINE_ON),
+            ..ScriptVehicle::default()
+        },
+        ScriptVehicle {
+            net_id: 8,
+            ..ScriptVehicle::default()
+        },
+    ]);
+    rt.sync_host_cache(
+        std::collections::HashMap::new(),
+        [(
+            BagTarget::Player(PlayerId(3)),
+            "player:custom:seatbelt".to_owned(),
+            BagValue::Bool(true),
+        )],
+    );
+    rt.load_resource(&bundle, &host).unwrap();
+    let m = match rt.call_export("dash", "probe", vec![], &host).unwrap() {
+        ScriptValue::Map(m) => m,
+        other => panic!("probe: {other:?}"),
+    };
+    let get = |k: &str| m.get(k).cloned().unwrap_or(ScriptValue::Null);
+    assert_eq!(get("lights"), ScriptValue::Int(2));
+    assert_eq!(get("left"), ScriptValue::Bool(false));
+    assert_eq!(get("right"), ScriptValue::Bool(true));
+    assert_eq!(get("engine"), ScriptValue::Bool(true));
+    // A car known only from a player's report has none of them.
+    for k in ["bLights", "bInd", "bEngine", "gear"] {
+        assert_eq!(get(k), ScriptValue::Bool(true), "{k}");
+    }
+    assert_eq!(get("belt3"), ScriptValue::Bool(true));
+    assert_eq!(get("belt4"), ScriptValue::Bool(false));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -8133,5 +8350,238 @@ fn runtime_errors_name_file_and_line_with_a_hint() {
     let err = rt.load_resource(&bundle, &host).unwrap_err().to_string();
     assert!(err.contains("err-hint/server/main.lua:3:"), "{err}");
     assert!(err.contains("Hint: a value used here is nil"), "{err}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// The client gearbox functions find a car by network ID or by native handle, answer nil for
+/// anything else, and pass only whole gear numbers and bounded, non-zero ratios to the game.
+#[test]
+fn client_gearbox_functions_take_net_ids_and_handles_and_check_values() {
+    use americasm_script_lua::{GearboxState, VehicleGearboxHost};
+    use std::sync::{Arc, Mutex};
+
+    const CAR: [u64; 2] = [0x55, 0x66];
+    struct FakeGearbox(Mutex<Vec<String>>);
+    impl VehicleGearboxHost for FakeGearbox {
+        fn read(&self, v: [u64; 2]) -> Option<GearboxState> {
+            (v == CAR).then(|| GearboxState {
+                gear: 2,
+                high_gear: 5,
+                ratios: vec![-3.5, 3.3, 2.1, 1.4, 1.0, 0.8],
+            })
+        }
+        fn set_gear(&self, v: [u64; 2], gear: u32) -> bool {
+            self.0.lock().unwrap().push(format!("gear {gear}"));
+            v == CAR
+        }
+        fn set_high_gear(&self, v: [u64; 2], gear: u32) -> bool {
+            self.0.lock().unwrap().push(format!("high {gear}"));
+            v == CAR
+        }
+        fn set_gear_ratio(&self, v: [u64; 2], gear: u32, ratio: f32) -> bool {
+            self.0.lock().unwrap().push(format!("ratio {gear} {ratio}"));
+            v == CAR
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_gearbox_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"gearbox\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+exports("probe", function()
+    local h = GetVehicleNativeHandle(88)
+    return {
+        byNet = GetVehicleGear(88), byHandle = GetVehicleGear(h), high = GetVehicleHighGear(88),
+        reverse = GetVehicleGearRatio(h, 0), top = GetVehicleGearRatio(88, 5),
+        pastTop = GetVehicleGearRatio(88, 6) == nil,
+        unknownIsNil = GetVehicleGear(99) == nil, textIsNil = GetVehicleGear("88") == nil,
+        setGear = SetVehicleGear(88, 3), fraction = SetVehicleGear(88, 1.5),
+        negative = SetVehicleGear(88, -1), setHigh = SetVehicleHighGear(h, 4),
+        setRatio = SetVehicleGearRatio(88, 1, 4), zero = SetVehicleGearRatio(88, 1, 0),
+        huge = SetVehicleGearRatio(88, 1, 1000), other = SetVehicleGear(99, 1),
+    }
+end)
+"#,
+    )
+    .unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    let fake = Arc::new(FakeGearbox(Mutex::new(Vec::new())));
+    rt.set_gearbox_host(Some(fake.clone()));
+    let mut handles = americasm_script_lua::EntityHandles::default();
+    handles.vehicles.insert(88, CAR);
+    rt.set_entity_handles(handles);
+    rt.load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+    let m = match rt.call_export("gearbox", "probe", vec![], &host).unwrap() {
+        ScriptValue::Map(m) => m,
+        other => panic!("probe: {other:?}"),
+    };
+    let num = |k: &str| match m.get(k) {
+        Some(ScriptValue::Float(f)) => *f,
+        Some(ScriptValue::Int(n)) => *n as f64,
+        other => panic!("{k}: {other:?}"),
+    };
+    let flag = |k: &str| match m.get(k) {
+        Some(ScriptValue::Bool(b)) => *b,
+        other => panic!("{k}: {other:?}"),
+    };
+    assert_eq!((num("byNet"), num("byHandle"), num("high")), (2.0, 2.0, 5.0));
+    assert_eq!((num("reverse"), num("top")), (-3.5, f64::from(0.8f32)));
+    assert!(flag("pastTop") && flag("unknownIsNil") && flag("textIsNil"));
+    assert!(flag("setGear") && flag("setHigh") && flag("setRatio"));
+    assert!(!flag("fraction") && !flag("negative") && !flag("zero") && !flag("huge"));
+    assert!(!flag("other"), "a car the client does not know");
+    assert_eq!(
+        *fake.0.lock().unwrap(),
+        ["gear 3", "high 4", "ratio 1 4"],
+        "only checked values reach the game"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn player_language_is_the_client_system_tag_or_english() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_language_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"language\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/client.lua\"]\nserver = [\"lua/server.lua\"]\n",
+    )
+    .unwrap();
+    let script = r#"
+exports("probe", function()
+    if GetPlayerLanguage == nil then return "absent" end
+    return GetPlayerLanguage()
+end)
+"#;
+    fs::write(dir.join("lua/server.lua"), script).unwrap();
+    fs::write(
+        dir.join("lua/client.lua"),
+        script,
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let probe = |rt: &mut LuaScriptRuntime| match rt
+        .call_export("language", "probe", vec![], &host)
+        .unwrap()
+    {
+        ScriptValue::Str(s) => s,
+        other => panic!("probe: {other:?}"),
+    };
+
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+    assert_eq!(probe(&mut client), "en-US", "nothing read yet");
+    client.set_player_language(Some("pl-PL"));
+    assert_eq!(probe(&mut client), "pl-PL");
+    client.set_player_language(Some("pt_br"));
+    assert_eq!(probe(&mut client), "pt-BR", "normalized");
+    client.set_player_language(Some("not a tag"));
+    assert_eq!(probe(&mut client), "en-US", "a bad tag falls back");
+    client.set_player_language(None);
+    assert_eq!(probe(&mut client), "en-US");
+
+    let mut server = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    server.set_player_language(Some("pl-PL"));
+    server.load_resource(&bundle, &host).unwrap();
+    assert_eq!(probe(&mut server), "absent", "client only");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn player_armour_reads_the_worn_pieces_and_sets_only_with_armor_worn() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_armour_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"armour\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/client.lua\"]\nserver = [\"lua/server.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lua/server.lua"),
+        "exports('probe', function() return GetPlayerArmour == nil and SetPlayerArmour == nil end)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lua/client.lua"),
+        r#"
+exports("get", function() return GetPlayerArmour() end)
+exports("set", function(v) return SetPlayerArmour(v) end)
+"#,
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+
+    let mut server = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    server.load_resource(&bundle, &host).unwrap();
+    assert_eq!(
+        server
+            .call_export("armour", "probe", vec![], &host)
+            .unwrap(),
+        ScriptValue::Bool(true),
+        "client only"
+    );
+
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+    let get =
+        |rt: &mut LuaScriptRuntime| match rt.call_export("armour", "get", vec![], &host).unwrap() {
+            ScriptValue::Float(n) => n,
+            ScriptValue::Int(i) => i as f64,
+            other => panic!("get: {other:?}"),
+        };
+    let set = |rt: &mut LuaScriptRuntime, v: f64| {
+        rt.call_export("armour", "set", vec![ScriptValue::Float(v)], &host)
+            .unwrap()
+    };
+    let _ = host.drain_client_world_ops();
+    assert_eq!(get(&mut client), 0.0, "no armor worn");
+    assert_eq!(
+        set(&mut client, 50.0),
+        ScriptValue::Bool(false),
+        "nothing to fill"
+    );
+    assert!(host.drain_client_world_ops().is_empty());
+
+    client.sync_local_armour(Some(40.0));
+    assert_eq!(get(&mut client), 40.0);
+    assert_eq!(set(&mut client, 250.0), ScriptValue::Bool(true));
+    assert_eq!(get(&mut client), 100.0, "clamped and seen at once");
+    let ops = host.drain_client_world_ops();
+    assert!(
+        matches!(ops.as_slice(), [americasm_scripting::ClientWorldOp::SetArmour { value }] if *value == 100.0),
+        "{ops:?}"
+    );
     let _ = fs::remove_dir_all(dir);
 }

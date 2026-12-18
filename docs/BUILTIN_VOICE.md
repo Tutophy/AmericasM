@@ -3,7 +3,10 @@
 AmericasM carries voice itself: proximity voice with loudness levels, radio channels and
 one-to-one phone calls. No pma-voice or Mumble server is needed. Clients capture and encode
 audio (Opus, 48 kHz) and send encrypted `VoiceFrame` packets to the game server; the server
-decides who receives each frame and relays it. A client never picks its own listeners.
+decides who receives each frame and relays it. A client script can name up to 64 voice targets
+for its own proximity voice (as with pma-voice); they hear it at any distance, but only inside the
+speaker's routing bucket, and every mute, block and limit below still applies.
+Nothing a client sends reaches a listener the server's own rules exclude.
 
 ## How the server routes a frame
 

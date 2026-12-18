@@ -129,6 +129,37 @@ const WORLD_READY_MIN_PEDS: u32 = 4;
 /// `camGameplayDirector` u32: milliseconds since the last input (the idle zoom starts past a limit).
 const GAMEPLAY_DIR_IDLE_MS_OFF: usize = 0xA7C;
 const WORLD_READY_SETTLE: Duration = Duration::from_secs(5);
+/// How long after the world is ready (the `world_ready` log line) the story's boot intro may
+/// still run. A swap 48 s in left the story alone; one at 1 s made it play the player's death
+/// (#162, #189).
+const STORY_INTRO_HOLD: Duration = Duration::from_secs(50);
+
+/// Brake input (0-255) from which the driver's brake lights count as on.
+const BRAKE_LIGHT_MIN: u8 = 32;
+
+/// How long the question about a server's own game files waits before the join goes on without
+/// them (#189).
+const STREAM_CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn stream_consent_timed_out(asked_since: Option<Instant>, now: Instant) -> bool {
+    asked_since.is_some_and(|t| now.saturating_duration_since(t) >= STREAM_CONSENT_TIMEOUT)
+}
+
+/// Whether the player's first character swap waits, because the story's boot intro that started
+/// at `world_ready_at` may still be running. Only the first swap of the game's run waits: the
+/// Creator (its auto-swap and previews) and the death fixes recreate the ped at once.
+fn story_intro_holds_swap(
+    world_ready_at: Option<Instant>,
+    first_swap_done: bool,
+    creator_open: bool,
+    death_fix_pending: bool,
+    now: Instant,
+) -> bool {
+    !first_swap_done
+        && !creator_open
+        && !death_fix_pending
+        && world_ready_at.is_some_and(|t| now.saturating_duration_since(t) < STORY_INTRO_HOLD)
+}
 
 /// How often the ragdoll holding a downed player on the floor is renewed; shorter than
 /// [`DOWNED_RAGDOLL_MIN_MS`] so the ragdoll never settles into a get-up.
@@ -154,6 +185,25 @@ pub const STORY_DENY_HASHES: &[u32] = &[
     0xc665_60e7,
 ];
 
+/// Story script the main story script ([`crate::boot_spawn::STORY_MAIN_SCRIPT`]) starts over
+/// and over while the world loads. `JustNoScript` ends each copy on its first run, and every
+/// restart takes the main script's script call stack deeper until the game's own assert stops
+/// the game (`title+0x3de5d72`, startup crash N5). Refused at `CreateThread` from boot instead.
+pub const STORY_RESTARTED_SCRIPT: u32 = 0xf024_c932;
+
+/// Whether `scrThread::CreateThread` refuses `prog_hash`. `block_story` is the story mission
+/// switch (on once the world is ready), `story_script_on` whether the main story script was let
+/// in, and `extra` the test list from `AMERICASM_SCRIPT_DENY`.
+pub fn refuse_script_thread(
+    prog_hash: u32,
+    block_story: bool,
+    story_script_on: bool,
+    extra: &[u32],
+) -> bool {
+    (story_script_on && prog_hash == STORY_RESTARTED_SCRIPT)
+        || (block_story && (STORY_DENY_HASHES.contains(&prog_hash) || extra.contains(&prog_hash)))
+}
+
 /// Strips low 4-bit host engine pointer tags (`ptr & !0x0f`).
 #[inline]
 pub const fn untag_ptr(ptr: u64) -> usize {
@@ -161,11 +211,40 @@ pub const fn untag_ptr(ptr: u64) -> usize {
 }
 
 /// Fast-path lock-free flag checked by `scrThread::CreateThread` detour.
+static PRERELEASE_WARNING_SHOWN: AtomicBool = AtomicBool::new(false);
+/// Queues the prerelease warning once per client process.
+fn notify_prerelease_build_once() {
+    let version = env!("CARGO_PKG_VERSION");
+
+    let Some(request) = crate::notification_center::prerelease_build_notification(version) else {
+        return;
+    };
+
+    if PRERELEASE_WARNING_SHOWN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let detail = format!(
+        "Client is running prerelease build {version}; it may be unstable and is not intended for production."
+    );
+
+    crate::diag_log::log("warn", &detail);
+
+    crate::overlay_d3d12::apply_notification_command(
+        crate::notification_center::ScriptNotificationCommand::Push(request),
+    );
+}
+
 static BLOCK_STORY_SCRIPTS: AtomicBool = AtomicBool::new(false);
 
 /// How many game script threads were asked for so far, and how many of those were refused.
 static SCRIPT_THREADS_ASKED: AtomicU64 = AtomicU64::new(0);
 static SCRIPT_THREADS_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// The first refused [`STORY_RESTARTED_SCRIPT`] start is logged, so a test run can see the fix.
+static STORY_RESTART_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Game script threads asked for so far, and how many of those the story filter refused.
 pub fn script_thread_counts() -> (u64, u64) {
@@ -283,6 +362,7 @@ fn draft_to_parsed_appearance(d: CreatorAppearanceDraft) -> ParsedAppearance {
         body_hip: d.body_hip,
         body_shoulder: d.body_shoulder,
         outfit: d.outfit,
+        settings: d.body_settings(),
     }
 }
 
@@ -814,7 +894,10 @@ fn process_engine_stream(rt: &mut AsiRuntime, title: &DiscoveredTitle) {
         if other_server_mounted {
             crate::diag_log::log(
                 "stream_skipped",
-                &format!("resource={} (another server's files are loaded; restart needed)", plan.resource),
+                &format!(
+                    "resource={} (another server's files are loaded; restart needed)",
+                    plan.resource
+                ),
             );
         } else if rt.stream_answer_for_session() == Some(crate::stream_consent::Choice::Allow) {
             rt.engine_stream.queue(plan);
@@ -1138,9 +1221,7 @@ fn tick_weapon_drops(
         }
     }
 
-    if pickup_pressed
-        && let Some(req) = rt.weapon_drops.try_build_pickup_request(lp.pos, now)
-    {
+    if pickup_pressed && let Some(req) = rt.weapon_drops.try_build_pickup_request(lp.pos, now) {
         let _ = rt
             .transport
             .send_net_event(EVENT_WEAPON_PICKUP_REQUEST, &req.encode());
@@ -1449,7 +1530,10 @@ fn tick_staff_modes(
             rt.staff.freeze_anchor = Some((lp.pos, lp.heading));
             crate::diag_log::log(
                 "staff_mode",
-                &format!("on=frozen pos=[{:.1},{:.1},{:.1}]", lp.pos[0], lp.pos[1], lp.pos[2]),
+                &format!(
+                    "on=frozen pos=[{:.1},{:.1},{:.1}]",
+                    lp.pos[0], lp.pos[1], lp.pos[2]
+                ),
             );
         }
     } else {
@@ -1470,7 +1554,10 @@ fn tick_staff_modes(
         crate::diag_log::log("staff_mode", &format!("on={what}"));
         if !matches!(wanted, StaffCamera::Off) {
             crate::overlay_d3d12::push_console_log(match wanted {
-                StaffCamera::Noclip(_) => "NOCLIP ON: WASD fly, Q/E down/up, arrows look, Shift fast, Ctrl slow".to_owned(),
+                StaffCamera::Noclip(_) => {
+                    "NOCLIP ON: WASD fly, Q/E down/up, arrows look, Shift fast, Ctrl slow"
+                        .to_owned()
+                }
                 _ => "SPECTATE ON: arrows turn the camera, W/S zoom".to_owned(),
             });
         }
@@ -1532,9 +1619,10 @@ fn tick_staff_modes(
                 let drift = (lp.pos[0] - anchor[0]).hypot(lp.pos[1] - anchor[1]);
                 if drift > STAFF_FREEZE_DRIFT_M
                     && lp.flags & player_flags::IN_VEHICLE == 0
-                    && rt.staff.last_teleport.is_none_or(|t| {
-                        now.saturating_duration_since(t) >= STAFF_FREEZE_SNAP_EVERY
-                    })
+                    && rt
+                        .staff
+                        .last_teleport
+                        .is_none_or(|t| now.saturating_duration_since(t) >= STAFF_FREEZE_SNAP_EVERY)
                 {
                     rt.staff.last_teleport = Some(now);
                     let _ = unsafe {
@@ -1550,13 +1638,16 @@ fn tick_staff_modes(
             let moved = n.step(input, dt);
             let (pos, yaw, frame) = (n.pos, n.yaw, n.camera_frame());
             if moved
-                && rt.staff.last_teleport.is_none_or(|t| {
-                    now.saturating_duration_since(t) >= STAFF_NOCLIP_TELEPORT_EVERY
-                })
+                && rt
+                    .staff
+                    .last_teleport
+                    .is_none_or(|t| now.saturating_duration_since(t) >= STAFF_NOCLIP_TELEPORT_EVERY)
             {
                 rt.staff.last_teleport = Some(now);
-                let _ = unsafe { StandaloneWorldSync::teleport_local_ped(title, local_ped, pos, yaw) };
-                let _ = unsafe { StandaloneWorldSync::set_local_ped_frozen(title, local_ped, true) };
+                let _ =
+                    unsafe { StandaloneWorldSync::teleport_local_ped(title, local_ped, pos, yaw) };
+                let _ =
+                    unsafe { StandaloneWorldSync::set_local_ped_frozen(title, local_ped, true) };
             }
             set_creator_camera_override(Some(frame));
         }
@@ -1581,12 +1672,41 @@ fn tick_staff_modes(
                     let _ = unsafe {
                         StandaloneWorldSync::teleport_local_ped(title, local_ped, spot, lp.heading)
                     };
-                    let _ =
-                        unsafe { StandaloneWorldSync::set_local_ped_frozen(title, local_ped, true) };
+                    let _ = unsafe {
+                        StandaloneWorldSync::set_local_ped_frozen(title, local_ped, true)
+                    };
                 }
                 set_creator_camera_override(Some(frame));
             }
             // Target not streamed in yet: the server moved us there; keep the last camera.
+        }
+    }
+}
+
+/// The three turn indicator keys: a fresh press counts for the car the player drives.
+fn poll_indicator_keys(rt: &mut AsiRuntime, input_suppressed: bool) {
+    #[cfg(windows)]
+    let foreground = game_window_is_foreground();
+    #[cfg(not(windows))]
+    let foreground = false;
+    use crate::vehicle_lights::IndicatorKey;
+    for (i, (action, key)) in [
+        (crate::keybinds::ACTION_INDICATOR_LEFT, IndicatorKey::Left),
+        (crate::keybinds::ACTION_INDICATOR_RIGHT, IndicatorKey::Right),
+        (crate::keybinds::ACTION_HAZARD_LIGHTS, IndicatorKey::Hazard),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let down = foreground
+            && !input_suppressed
+            && rt
+                .keybinds
+                .vk_for_action(action)
+                .and_then(|v| i32::try_from(v).ok())
+                .is_some_and(photo_key_down);
+        if rt.indicator_key_edges[i].pressed(down) {
+            crate::vehicle_lights::note_indicator_press(key);
         }
     }
 }
@@ -1743,7 +1863,7 @@ const NO_GAME_TICK_GIVE_UP: Duration = Duration::from_secs(240);
 const SCRIPTS_WITHOUT_TICK_GIVE_UP: Duration = Duration::from_secs(90);
 
 /// Last resort while the title has not started its scripts at all (cold pipeline cache on
-/// VODKA 0.6.3 took 762 s / ~12.7 min for ~81,000 pipelines — PR #45 / Issue #39).
+/// VODKA 0.6.3 took 762 s / ~12.7 min for ~81,000 pipelines â€” PR #45 / Issue #39).
 const NO_SCRIPTS_GIVE_UP: Duration = Duration::from_secs(45 * 60);
 
 /// What a connected session that has had no script tick yet does now (PR #45).
@@ -1786,7 +1906,7 @@ fn no_tick_wait(
 const OVERLAY_PRESENT_BYPASS_AFTER: Duration = Duration::from_secs(5);
 
 /// Grace period after Save-Free Boot reaches `Ready` with streaming enabled before retrying a
-/// missing `LOCAL_PLAYER` ped (Issue #35 — AMD 7900 GRE stationary no-character load).
+/// missing `LOCAL_PLAYER` ped (Issue #35 â€” AMD 7900 GRE stationary no-character load).
 const LOCAL_PED_STALL_GRACE: Duration = Duration::from_millis(1_500);
 const LOCAL_PED_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_LOCAL_PED_RETRIES: u32 = 12;
@@ -2060,7 +2180,7 @@ fn evaluate_first_tick_wait(
 }
 
 /// Evaluates whether the local player's environmental death is owned by a server death/respawn
-/// resource (B10 — checks `player:downed`, `death:respawnPending`, and `spawn:alive == false`).
+/// resource (B10 â€” checks `player:downed`, `death:respawnPending`, and `spawn:alive == false`).
 fn server_owns_local_death(
     state_bags: &americasm_proto::StateBagStore,
     local_pid: Option<PlayerId>,
@@ -2069,12 +2189,16 @@ fn server_owns_local_death(
         return false;
     };
     let target = BagTarget::Player(pid);
-    matches!(state_bags.get(target, "player:downed"), Some(BagValue::Bool(true)))
-        || matches!(
-            state_bags.get(target, "death:respawnPending"),
-            Some(BagValue::Bool(true))
-        )
-        || matches!(state_bags.get(target, "spawn:alive"), Some(BagValue::Bool(false)))
+    matches!(
+        state_bags.get(target, "player:downed"),
+        Some(BagValue::Bool(true))
+    ) || matches!(
+        state_bags.get(target, "death:respawnPending"),
+        Some(BagValue::Bool(true))
+    ) || matches!(
+        state_bags.get(target, "spawn:alive"),
+        Some(BagValue::Bool(false))
+    )
 }
 
 /// Grace period before releasing an unclaimed local environmental death (B10).
@@ -2199,11 +2323,7 @@ static STALL_WATCH_EPOCH: OnceLock<Instant> = OnceLock::new();
 #[inline]
 fn stall_watch_now_ms() -> u64 {
     let epoch = STALL_WATCH_EPOCH.get_or_init(Instant::now);
-    epoch
-        .elapsed()
-        .as_millis()
-        .min(u128::from(u64::MAX - 1)) as u64
-        + 1
+    epoch.elapsed().as_millis().min(u128::from(u64::MAX - 1)) as u64 + 1
 }
 
 /// Arms (or disarms) the lock-free background script-thread stall watcher.
@@ -2229,12 +2349,11 @@ fn init_stall_watch(mp_enabled: bool) -> bool {
     armed
 }
 
-/// Records a main-script-thread heartbeat for the background stall watcher (lock-free, ~1 ns).
+/// Records a script-tick heartbeat for the background stall watcher and keeps the authorized
+/// script-tick thread ID synced with RAGE9's active worker/fiber thread (lock-free, ~1 ns).
 #[inline]
 fn record_script_tick_heartbeat() {
-    if crate::native_invoker::script_main_thread_id() == 0 {
-        crate::native_invoker::register_current_as_script_main_thread();
-    }
+    crate::native_invoker::register_current_as_script_main_thread();
     if STALL_WATCH_ENABLED.load(Ordering::Relaxed) {
         STALL_WATCH_LAST_TICK_MS.store(stall_watch_now_ms(), Ordering::Release);
     }
@@ -2270,8 +2389,7 @@ impl StallWatchGate {
         if stalled_ms < self.threshold_ms {
             return false;
         }
-        if self.last_sample_ms != 0
-            && now_ms.saturating_sub(self.last_sample_ms) < self.cooldown_ms
+        if self.last_sample_ms != 0 && now_ms.saturating_sub(self.last_sample_ms) < self.cooldown_ms
         {
             return false;
         }
@@ -2400,9 +2518,10 @@ pub fn client_lmp3_caps_for(shared_npcs_opt_in: bool) -> Lmp3Capabilities {
 /// on for testing; they are off otherwise).
 pub fn client_lmp3_caps() -> Lmp3Capabilities {
     static OPT_IN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    client_lmp3_caps_for(*OPT_IN.get_or_init(|| {
-        std::env::var("AMERICASM_SHARED_NPCS").is_ok_and(|v| v.trim() == "1")
-    }))
+    client_lmp3_caps_for(
+        *OPT_IN
+            .get_or_init(|| std::env::var("AMERICASM_SHARED_NPCS").is_ok_and(|v| v.trim() == "1")),
+    )
 }
 
 pub fn encode_lmp3_hello_payload(caps: Lmp3Capabilities) -> Vec<u8> {
@@ -2557,6 +2676,7 @@ pub struct AsiRuntime {
     voice_open_mic: bool,
     transport: ClientTransport,
     world_sync: StandaloneWorldSync,
+    projectile_sync: crate::projectile_sync::ProjectileSync,
     resources: ClientResourceManager,
     pending_despawn_all: bool,
     /// Set by `end_session_state()` so the next main script tick strips Server-A weapons, ejects
@@ -2652,8 +2772,11 @@ pub struct AsiRuntime {
     max_health: f32,
     /// The local ped's armor bar (`0..=100`), `None` without armor; re-read with the threshold.
     local_armor: Option<f32>,
+    /// The armor bar a client script asked for (`SetPlayerArmour`), put on the worn pieces at the
+    /// next armor read.
+    pending_local_armor: Option<f32>,
     /// When the last own-health report went to the server, and the value it carried.
-    last_vitals_sent: Option<(Instant, f32)>,
+    last_vitals_sent: Option<(Instant, Vitals)>,
     /// Vehicle and seat of the last `local_seat` log line.
     last_seat_log: Option<(usize, i8)>,
     /// The local player sits in a seat another player holds.
@@ -2677,7 +2800,7 @@ pub struct AsiRuntime {
     attached_at: Option<Instant>,
     /// Whether `awaiting_title_attach` was already logged while shaders compile (Issue #39).
     awaiting_title_logged: bool,
-    /// When the title was first seen starting a script thread (see [`SCRIPT_THREAD_SEEN`] — PR #45).
+    /// When the title was first seen starting a script thread (see [`SCRIPT_THREAD_SEEN`] â€” PR #45).
     scripts_seen_at: Option<Instant>,
     /// Whether the "still waiting for the game's scripts" line was logged for this connection (PR #45).
     waiting_for_scripts_logged: bool,
@@ -2778,10 +2901,20 @@ pub struct AsiRuntime {
     last_loading_theme: Option<LoadingScreenTheme>,
     world_ready: bool,
     world_ready_since: Option<Instant>,
+    /// Since when the question about the server's own game files waits for an answer.
+    stream_prompt_since: Option<Instant>,
+    /// When the world became ready (the `world_ready` log line); `world_ready_since` starts at
+    /// the beginning of the settle before it.
+    world_ready_at: Option<Instant>,
+    /// A local character swap finished in this run of the game.
+    first_local_swap_done: bool,
+    /// The player was told their character waits for the story's boot intro.
+    intro_hold_told: bool,
     character_locked: bool,
     last_error: Option<String>,
     scratch_remote_peds: Vec<(PlayerId, PlayerState)>,
     scratch_remote_vehs: Vec<(NetEntityId, VehicleState)>,
+    vehicle_fires: crate::vehicle_fire::VehicleFires,
     scratch_speaker_positions: HashMap<PlayerId, [f32; 3]>,
     scratch_speaker_cabins: HashMap<PlayerId, CabinAcousticState>,
     active_speakers: HashMap<PlayerId, SpeakerActivity>,
@@ -2829,6 +2962,7 @@ pub struct AsiRuntime {
     /// Server-replicated ground weapon drops + keybind edges (`drop` and `E` pickup).
     weapon_drops: crate::weapon_drops::WeaponDropClientState,
     weapon_drop_key_edge: crate::photo_mode::KeyEdge,
+    indicator_key_edges: [crate::photo_mode::KeyEdge; 3],
     weapon_pickup_key_edge: crate::photo_mode::KeyEdge,
     netdump: ClientNetdumpRecorder,
     netdump_tick: u32,
@@ -2857,7 +2991,8 @@ pub struct AsiRuntime {
     last_restart_notice_key: Option<([u8; 16], u16)>,
     /// Signed V3.0 priority reconnect token preserved across graceful-restart disconnect for
     /// pre-join `ClientAuth` attachment in `connect_transport_unlocked_with_priority_token`.
-    pending_reconnect_priority_token: Option<(String, americasm_proto::lmp3::ReconnectPriorityToken)>,
+    pending_reconnect_priority_token:
+        Option<(String, americasm_proto::lmp3::ReconnectPriorityToken)>,
 }
 
 // SAFETY: `AsiRuntime` is strictly synchronized behind the global `RUNTIME` `Mutex`.
@@ -3130,6 +3265,7 @@ impl AsiRuntime {
         self.health_max_ped = 0;
         self.dead_threshold_at = None;
         self.health_ref = None;
+        self.last_vitals_sent = None;
         self.downed_anchor = None;
         self.downed_frozen_ped = 0;
         self.downed_ragdoll_at = None;
@@ -3203,6 +3339,7 @@ impl AsiRuntime {
             && state.seat_idx == 0
             && state.veh_model == model
             && (!id.is_valid() || synced_ptr_nid.is_none_or(|current| current == id))
+            && !synced_ptr_nid.is_some_and(|id| self.transport.vehicle_removed(id))
             && !self.yielding_seat(local_veh_ptr, state.seat_idx))
         .then_some(veh)
     }
@@ -3242,6 +3379,16 @@ impl AsiRuntime {
         synced_ptr_nid: Option<NetEntityId>,
         now: Instant,
     ) -> Option<LocalVehicleReport> {
+        // A missing snapshot alone must never evict a driver. On a confirmed
+        // removal, yield this binding before the send pacer so the world step
+        // keeps the car tracked until the engine accepts the occupant's exit.
+        if state.flags & player_flags::IN_VEHICLE != 0
+            && state.seat_idx == 0
+            && let Some(ptr) = local_veh_ptr.filter(|&ptr| ptr != 0)
+            && synced_ptr_nid.is_some_and(|id| self.transport.vehicle_removed(id))
+        {
+            self.seat_yield = Some(LocalSeatYield::for_conflict(self.seat_yield, ptr, 0, now));
+        }
         // The world step consumes a fresh engine read every frame. Only
         // transmitting is paced. A passenger must keep their car in scope
         // between datagrams, including a seat change or a new binding.
@@ -3468,6 +3615,7 @@ impl AsiRuntime {
     }
 
     fn clear_session_intents(&mut self) {
+        self.vehicle_fires = Default::default();
         self.local_health_server = SERVER_FULL_HEALTH;
         self.downed_after_respawn = false;
         self.reset_local_seat();
@@ -3477,7 +3625,9 @@ impl AsiRuntime {
         self.granted_weapons.clear();
         self.weapon_ammo_ledger.clear();
         self.weapon_drops.clear();
+        self.projectile_sync = Default::default();
         self.weapon_drop_key_edge = crate::photo_mode::KeyEdge::default();
+        self.indicator_key_edges = Default::default();
         self.weapon_pickup_key_edge = crate::photo_mode::KeyEdge::default();
         self.pending_body_loadout_sync = false;
         self.hook_fired_weapons.clear();
@@ -3509,6 +3659,7 @@ impl AsiRuntime {
         self.last_voice_tx_active = false;
         // Script sounds end and a script's game volume or mute is undone with the session.
         crate::script_audio::reset();
+        crate::custom_radio::reset();
         // V04 / SND-03: mute session audio on disconnect only if a live world session had started.
         if should_mute_audio_on_session_end(self.entered_world_notified) {
             crate::process_audio::set_muted(true);
@@ -3540,6 +3691,7 @@ impl AsiRuntime {
         self.pending_force_teleport = None;
         self.pending_local_health = None;
         self.health_ref = None;
+        self.last_vitals_sent = None;
         self.pending_open_creator = false;
         self.creator_auto_swapped = false;
         // A Creator left open on the old server must not land the player on its return spot.
@@ -3607,7 +3759,8 @@ impl AsiRuntime {
             self.pending_reconnect_priority_token = None;
         }
         self.nui_cache_dir = (std::env::var("AMERICASM_NUI").as_deref() != Ok("0")).then(|| {
-            let root = crate::isolation::resolve_data_dir(self.dll_dir.as_deref()).join("nui-cache");
+            let root =
+                crate::isolation::resolve_data_dir(self.dll_dir.as_deref()).join("nui-cache");
             americasm_nui::nui_profile_dir_for_server(&root, &self.last_connected_endpoint)
         });
         self.transport = connected;
@@ -3668,6 +3821,7 @@ impl AsiRuntime {
             voice_open_mic: false,
             transport,
             world_sync: StandaloneWorldSync::new(),
+            projectile_sync: Default::default(),
             resources: ClientResourceManager::new(),
             pending_despawn_all: false,
             pending_local_session_reset: false,
@@ -3721,6 +3875,7 @@ impl AsiRuntime {
             move_context_resets: 0,
             max_health: 100.0,
             local_armor: None,
+            pending_local_armor: None,
             last_vitals_sent: None,
             last_seat_log: None,
             seat_yield: None,
@@ -3799,10 +3954,15 @@ impl AsiRuntime {
             last_loading_theme: None,
             world_ready: false,
             world_ready_since: None,
+            stream_prompt_since: None,
+            world_ready_at: None,
+            first_local_swap_done: false,
+            intro_hold_told: false,
             character_locked: false,
             last_error: None,
             scratch_remote_peds: Vec::new(),
             scratch_remote_vehs: Vec::new(),
+            vehicle_fires: Default::default(),
             scratch_speaker_positions: HashMap::new(),
             scratch_speaker_cabins: HashMap::new(),
             active_speakers: HashMap::new(),
@@ -3833,6 +3993,7 @@ impl AsiRuntime {
             photo_release_vk: None,
             weapon_drops: crate::weapon_drops::WeaponDropClientState::new(),
             weapon_drop_key_edge: crate::photo_mode::KeyEdge::default(),
+            indicator_key_edges: Default::default(),
             weapon_pickup_key_edge: crate::photo_mode::KeyEdge::default(),
             netdump: ClientNetdumpRecorder::default(),
             netdump_tick: 0,
@@ -3875,7 +4036,10 @@ impl AsiRuntime {
             if crate::stream_consent::is_verified(&self.last_connected_endpoint, &verified) {
                 crate::diag_log::log(
                     "stream_consent",
-                    &format!("server={} verified by the directory", self.last_connected_endpoint),
+                    &format!(
+                        "server={} verified by the directory",
+                        self.last_connected_endpoint
+                    ),
                 );
                 self.stream_answer = Some(crate::stream_consent::Choice::Allow);
             }
@@ -4127,7 +4291,7 @@ pub fn init_host_abi(abi: ValidatedHostAbi) -> bool {
     // SP dormancy: never wire the near-allocator or a host tick callback unless MP is enabled.
     if enabled {
         pin_self_module();
-        // Wire `HostAbi::near_alloc` directly into `cta-hook`'s ±2 GiB trampoline allocator!
+        // Wire `HostAbi::near_alloc` directly into `cta-hook`'s Â±2 GiB trampoline allocator!
         americasm_hook::register_near_allocator(near_alloc);
     }
     if let Some(dir) = crash_dir {
@@ -4706,6 +4870,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         rt.pending_local_session_reset = false;
         rt.pending_local_health = None;
         rt.health_ref = None;
+        rt.last_vitals_sent = None;
         rt.pending_local_weapon = None;
         rt.local_health = 100.0;
         rt.local_downed = false;
@@ -5449,6 +5614,7 @@ pub fn detach() {
         rt.resmon_entries.clear();
         rt.resmon_sampled_at = None;
         rt.world_sync.clear_tracking();
+        rt.projectile_sync = Default::default();
         rt.script_to_native_blips.clear();
         rt.native_blips_to_release.clear();
         rt.active_speakers.clear();
@@ -5486,6 +5652,9 @@ pub fn detach() {
         rt.waiting_for_scripts_logged = false;
         rt.world_ready = false;
         rt.world_ready_since = None;
+        rt.world_ready_at = None;
+        rt.first_local_swap_done = false;
+        rt.intro_hold_told = false;
         rt.pending_despawn_all = false;
         rt.pending_local_session_reset = false;
         rt.pending_respawn = None;
@@ -5493,6 +5662,7 @@ pub fn detach() {
         rt.pending_local_health = None;
         rt.health_ref = None;
         rt.pending_open_creator = false;
+        rt.last_vitals_sent = None;
         rt.creator_auto_swapped = false;
         rt.creator_anchor = None;
         rt.creator_return = None;
@@ -5591,7 +5761,12 @@ fn tick_marks_end(spent: Duration, paused: bool) {
                 if !out.is_empty() {
                     out.push(',');
                 }
-                out.push_str(&format!("{}-{}:{:.0}", w[0].0, w[1].0, d.as_secs_f32() * 1000.0));
+                out.push_str(&format!(
+                    "{}-{}:{:.0}",
+                    w[0].0,
+                    w[1].0,
+                    d.as_secs_f32() * 1000.0
+                ));
             }
         }
         out
@@ -5673,6 +5848,127 @@ fn take_requeued_overlay_commands() -> Vec<OverlayCommand> {
         .lock()
         .map(|mut q| std::mem::take(&mut *q))
         .unwrap_or_default()
+}
+
+/// Maximum time allowed for `detach()` + graceful `WM_CLOSE` before a dedicated watchdog thread
+/// forcibly ends the host process so a deadlocked DLL detach or COM teardown never leaves a
+/// zombie `vodka.exe` / host process behind.
+const QUIT_WATCHDOG_DEADLINE: Duration = Duration::from_millis(2500);
+/// Brief window after posting `WM_CLOSE` to let the host flush its own state and exit cleanly
+/// before falling back to `TerminateProcess` (bypassing `LdrShutdownProcess` / `DllMain` locks).
+const QUIT_GRACEFUL_CLOSE_WAIT: Duration = Duration::from_millis(400);
+
+static QUIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+fn terminate_current_process(code: u32) -> ! {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // SAFETY: `GetCurrentProcess()` returns the valid pseudo-handle for the current process.
+    // Calling `TerminateProcess` after our own cleanup avoids `std::process::exit` ->
+    // `ExitProcess` -> `LdrShutdownProcess` deadlocks inside host runtimes (e.g. `vodka.exe`,
+    // D3D12, SDL3, WebView2) that otherwise leave a zombie process running after the window closes.
+    unsafe {
+        TerminateProcess(GetCurrentProcess(), code);
+    }
+    std::process::abort()
+}
+
+#[cfg(not(windows))]
+fn terminate_current_process(code: u32) -> ! {
+    std::process::exit(code as i32)
+}
+
+#[cfg(windows)]
+fn post_window_close(hwnd: usize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    // SAFETY: `PostMessageW` is asynchronous and returns 0 when `hwnd` is no longer valid.
+    unsafe { PostMessageW(hwnd as *mut core::ffi::c_void, WM_CLOSE, 0, 0) != 0 }
+}
+
+#[cfg(not(windows))]
+fn post_window_close(_hwnd: usize) -> bool {
+    false
+}
+
+struct QuitTarget<'a> {
+    hwnd: usize,
+    reason: Option<&'a str>,
+    graceful_wait: Duration,
+}
+
+/// Executes the ordered quit sequence: mark clean exit, optional server disconnect, client detach,
+/// asynchronous `WM_CLOSE` with a brief graceful window, then hard termination if still alive.
+fn run_quit_sequence(
+    target: QuitTarget<'_>,
+    mut mark_clean_exit: impl FnMut(),
+    mut do_disconnect: impl FnMut(&str),
+    mut do_detach: impl FnMut(),
+    mut post_close: impl FnMut(usize) -> bool,
+    mut sleep_fn: impl FnMut(Duration),
+    mut hard_terminate: impl FnMut(u32),
+) {
+    mark_clean_exit();
+    if let Some(r) = target.reason {
+        do_disconnect(r);
+    }
+    do_detach();
+    if target.hwnd != 0 && post_close(target.hwnd) && !target.graceful_wait.is_zero() {
+        sleep_fn(target.graceful_wait);
+    }
+    hard_terminate(0);
+}
+
+/// Arms a lock-free watchdog that calls `on_timeout(0)` if shutdown does not finish within
+/// `deadline`, guaranteeing the host process exits even if `detach()` blocks on a host lock.
+fn arm_quit_watchdog(deadline: Duration, on_timeout: impl FnOnce(u32) + Send + 'static) {
+    let _ = std::thread::Builder::new()
+        .name("cta-asi-quit-watchdog".to_owned())
+        .spawn(move || {
+            std::thread::sleep(deadline);
+            on_timeout(0);
+        });
+}
+
+fn quit_host_process(reason: Option<&str>) -> ! {
+    if QUIT_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+        // Another thread is already shutting down the process; wait briefly for it to finish,
+        // then ensure termination so we never return into a half-detached runtime.
+        std::thread::sleep(QUIT_WATCHDOG_DEADLINE);
+        terminate_current_process(0);
+    }
+    let hwnd = crate::overlay_d3d12::captured_game_hwnd();
+    arm_quit_watchdog(QUIT_WATCHDOG_DEADLINE, |code| {
+        terminate_current_process(code);
+    });
+    run_quit_sequence(
+        QuitTarget {
+            hwnd,
+            reason,
+            graceful_wait: QUIT_GRACEFUL_CLOSE_WAIT,
+        },
+        || crate::boot_guard::mark(crate::boot_guard::Stage::CleanExit),
+        |r| {
+            let _ = disconnect(r);
+        },
+        detach,
+        |h| {
+            let posted = post_window_close(h);
+            crate::diag_log::log(
+                "quit_host",
+                &format!(
+                    "hwnd=0x{h:x} wm_close_posted={posted} reason={}",
+                    reason.unwrap_or("quit")
+                ),
+            );
+            posted
+        },
+        std::thread::sleep,
+        |code| terminate_current_process(code),
+    );
+    terminate_current_process(0)
 }
 
 /// Runs the overlay's queued commands. `in_script_tick` is false on the background poll thread
@@ -5765,25 +6061,22 @@ fn drain_overlay_commands(in_script_tick: bool) {
                 let _ = disconnect("console disconnect");
             }
             OverlayCommand::Quit => {
-                detach();
-                std::process::exit(0);
+                quit_host_process(None);
             }
             OverlayCommand::QuitWithReason(reason) => {
-                let _ = disconnect(&reason);
-                detach();
-                std::process::exit(0);
+                quit_host_process(Some(&reason));
             }
-            OverlayCommand::StoryMode => match crate::dev_console::story::spawn_story_mode_relaunch() {
-                Ok(()) => {
-                    crate::diag_log::log("storymode", "restarting the game in story mode");
-                    let _ = disconnect("left for story mode");
-                    detach();
-                    std::process::exit(0);
+            OverlayCommand::StoryMode => {
+                match crate::dev_console::story::spawn_story_mode_relaunch() {
+                    Ok(()) => {
+                        crate::diag_log::log("storymode", "restarting the game in story mode");
+                        quit_host_process(Some("left for story mode"));
+                    }
+                    Err(e) => {
+                        crate::overlay_d3d12::push_console_log(format!("ERROR: storymode: {e}"));
+                    }
                 }
-                Err(e) => {
-                    crate::overlay_d3d12::push_console_log(format!("ERROR: storymode: {e}"));
-                }
-            },
+            }
             OverlayCommand::NuiDevTools => {
                 if let Ok(mut rt) = runtime_lock().lock()
                     && !rt.resources.nui_mut().open_dev_tools()
@@ -5861,7 +6154,17 @@ fn drain_overlay_commands(in_script_tick: bool) {
                     let parsed = draft_to_parsed_appearance(draft);
                     rt.creator_preview_appearance = Some(parsed);
                     rt.creator_preview_dirty = true;
-                    if draft.ped_model != 0 && draft.ped_model != prev_model {
+                    if draft.outfit != 0
+                        && rt.world_sync.local_outfit() != (draft.ped_model, draft.outfit)
+                    {
+                        // Restoring a saved outfit can require a new ped even on the same model.
+                        rt.world_sync.queue_local_model_swap_outfit(
+                            draft.ped_model,
+                            draft.outfit,
+                            None,
+                            false,
+                        );
+                    } else if draft.ped_model != 0 && draft.ped_model != prev_model {
                         rt.world_sync.queue_local_model_swap(draft.ped_model);
                     }
                 } else {
@@ -5909,6 +6212,7 @@ fn drain_overlay_commands(in_script_tick: bool) {
                             glasses: appearance.glasses,
                             undershirt: appearance.undershirt,
                             outfit: appearance.outfit,
+                            settings: appearance.body_settings(),
                         },
                     };
                     if let Err(err) = rt.transport.send_character_create(&req) {
@@ -6219,7 +6523,10 @@ fn drain_player_block_settings_changes(rt: &mut AsiRuntime) {
     if raw.is_empty() {
         return;
     }
-    let changes: Vec<(String, u32)> = raw.into_iter().map(|(_, row, value)| (row, value)).collect();
+    let changes: Vec<(String, u32)> = raw
+        .into_iter()
+        .map(|(_, row, value)| (row, value))
+        .collect();
     let now_unix = player_blocks_unix_secs_now();
     let res = rt
         .player_blocks
@@ -6467,6 +6774,55 @@ fn show_script_lines(lines: Vec<(String, String)>) {
     }
 }
 
+/// Tells the script author in F8 that an event to the server was refused because it cannot
+/// be encoded (over the 900-byte wire limit). Nothing was queued; no message is added to the
+/// wire, so this works with every server. At most 5 lines a second, so a loop that fires such
+/// events cannot flood the console. Other errors (not connected) stay silent as before.
+/// Applies the server's NUI page limit (`setr nui_max_frames`, default 64) before resources
+/// start, so their pages mount under the server's limit and not the default.
+fn apply_server_nui_limit(rt: &mut AsiRuntime) {
+    let Some(americasm_proto::state_bag::BagValue::Str(s)) = rt.transport.state_bags().get(
+        americasm_proto::state_bag::BagTarget::Global,
+        "__convar:nui_max_frames",
+    ) else {
+        return;
+    };
+    let Ok(n) = s.trim().parse::<usize>() else {
+        return;
+    };
+    let range = americasm_nui::NUI_FRAME_LIMIT_RANGE;
+    if rt.resources.nui_mut().max_frames() != n.clamp(*range.start(), *range.end()) {
+        let set = rt.resources.nui_mut().set_max_frames(n);
+        crate::diag_log::log("nui_max_frames", &format!("server={n} limit={set}"));
+    }
+}
+
+fn report_script_event_refused(name: &str, size: usize, err: &americasm_proto::TransportError) {
+    static GATE: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    if !matches!(err, americasm_proto::TransportError::Codec(_)) {
+        return;
+    }
+    {
+        let mut gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let (since, count) = gate.get_or_insert((now, 0));
+        if now.duration_since(*since) >= Duration::from_secs(1) {
+            *since = now;
+            *count = 0;
+        }
+        *count += 1;
+        if *count > 5 {
+            return;
+        }
+    }
+    let line = format!(
+        "[script] event \"{name}\" to the server was not sent ({size} bytes of arguments): {err}. One event carries at most {} bytes; split larger values into parts",
+        americasm_proto::MAX_EVENT_PAYLOAD_LEN
+    );
+    crate::diag_log::log("script", &line);
+    crate::overlay_d3d12::push_console_log(line);
+}
+
 /// Client script events to the server are paced under the server's event budget. Tells the
 /// player in F8 when a script queues more than leaves in a few seconds, and when events are
 /// dropped because too much is waiting, instead of letting the server drop them silently.
@@ -6562,7 +6918,11 @@ fn publish_dev_stats(rt: &mut AsiRuntime, local_pos: [f32; 3], now: Instant) {
         None
     };
     let dist = |p: [f32; 3]| {
-        let d = [p[0] - local_pos[0], p[1] - local_pos[1], p[2] - local_pos[2]];
+        let d = [
+            p[0] - local_pos[0],
+            p[1] - local_pos[1],
+            p[2] - local_pos[2],
+        ];
         (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
     };
     let mut net_objects = Vec::new();
@@ -6652,7 +7012,9 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
     }
     for (name, payload) in flush.server_events {
         note_net_event(rt, true, &name, payload.len());
-        let _ = rt.transport.send_script_event(&name, &payload);
+        if let Err(err) = rt.transport.send_script_event(&name, &payload) {
+            report_script_event_refused(&name, payload.len(), &err);
+        }
     }
     report_script_event_pacing(rt);
     for (target, key, value, replicated) in flush.state_bag_writes {
@@ -6685,6 +7047,7 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
     let local_pid = rt.transport.local_player_id().unwrap_or(PlayerId::NONE);
     for op in flush.client_world_ops {
         match op {
+            ClientWorldOp::PlayTaskAnim(anim) => rt.world_sync.queue_task_anim(local_pid, anim),
             ClientWorldOp::PlayEmote {
                 dict_hash,
                 clip_hash,
@@ -6725,20 +7088,70 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
                     rt.pending_local_weapon = Some(item);
                 }
             }
+            ClientWorldOp::SetArmour { value } => rt.pending_local_armor = Some(value),
             ClientWorldOp::DiscordPresence(op) => {
                 if let americasm_scripting::DiscordPresenceOp::AppId(id) = &op {
                     rt.discord_script_app_id = Some(id.clone());
                 } else {
-                    rt.discord_script.get_or_insert_with(Default::default).apply(&op);
+                    rt.discord_script
+                        .get_or_insert_with(Default::default)
+                        .apply(&op);
                 }
                 rt.discord_presence_dirty = true;
             }
+            ClientWorldOp::AudioStream { resource, op } => match op {
+                americasm_scripting::AudioStreamOp::Station {
+                    name,
+                    url,
+                    volume,
+                    picture,
+                } => {
+                    crate::custom_radio::configure(&resource, Some((name, url, volume)));
+                    let png = picture.as_deref().map(|file| {
+                        let path = rt
+                            .resources
+                            .resource_sound_path(&resource, file)
+                            .ok_or_else(|| {
+                                format!("{file} is not a file the resource sends to players")
+                            })?;
+                        let meta = std::fs::metadata(&path).map_err(|e| format!("{file}: {e}"))?;
+                        if meta.len() > crate::custom_radio::MAX_PICTURE_FILE {
+                            return Err(format!("{file} is bigger than 4 MB"));
+                        }
+                        // Page files may sit scrambled in the private cache.
+                        americasm_resources::private_cache::read(&path)
+                            .map_err(|e| format!("{file}: {e}"))
+                    });
+                    let done = match png.transpose() {
+                        Ok(png) => crate::custom_radio::set_picture(&resource, png.as_deref()),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = done {
+                        crate::diag_log::log(
+                            "custom_radio",
+                            &format!("{resource}: the station picture: {e}"),
+                        );
+                    }
+                }
+                americasm_scripting::AudioStreamOp::StationOff => {
+                    crate::custom_radio::configure(&resource, None);
+                }
+                op => {
+                    let resources = &rt.resources;
+                    crate::script_audio::stream_op(&resource, op, |res, file| {
+                        resources.resource_sound_path(res, file)
+                    });
+                }
+            },
         }
     }
 }
 
 /// Stops the local player's emote here and for everyone nearby.
 fn stop_local_emote(rt: &mut AsiRuntime, local_pid: PlayerId) {
+    if rt.world_sync.stop_task_anim(local_pid) {
+        return;
+    }
     let anim = AnimSync {
         player_id: local_pid,
         dict_hash: 0,
@@ -6767,6 +7180,22 @@ fn send_chat_line(rt: &mut AsiRuntime, text: &str, may_queue: bool) {
     let (cmd, rest) = trimmed
         .split_once(char::is_whitespace)
         .unwrap_or((trimmed, ""));
+    if cmd.eq_ignore_ascii_case("/streamreset") {
+        let endpoint = rt.last_connected_endpoint.clone();
+        let result = if !rest.trim().is_empty() {
+            "Usage: /streamreset".to_owned()
+        } else if endpoint.is_empty() {
+            "Connect to a server first.".to_owned()
+        } else {
+            match rt.stream_consent_store().forget(&endpoint) {
+                Ok(true) => "Stream choice cleared for the next join. Restart the game to unload mounted files.".to_owned(),
+                Ok(false) => "No saved stream choice for this server.".to_owned(),
+                Err(error) => format!("Could not clear the stream choice: {error}"),
+            }
+        };
+        crate::overlay_d3d12::push_console_log(result);
+        return;
+    }
     if cmd.eq_ignore_ascii_case("/gadget") {
         match crate::overlay_ui::parse_gadget_arg(rest) {
             Some(item) => {
@@ -6878,6 +7307,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 rt.last_connected_server_name = server_info.name.clone();
                 rt.stream_answer = None;
                 rt.stream_prompt_shown = None;
+                rt.stream_prompt_since = None;
                 rt.stream_verified_checked = false;
                 rt.stream_restart_shown = None;
                 rt.entered_world_notified = false;
@@ -6943,6 +7373,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
             }
             ClientEvent::PlayerLeft { player_id, reason } => {
                 rt.world_sync.peer_left(player_id);
+                rt.projectile_sync.peer_left(player_id);
                 rt.active_speakers.remove(&player_id);
                 crate::voice_listen::forget(player_id);
                 if let Some(voice) = &mut rt.voice {
@@ -7068,10 +7499,9 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                             }
                         }
                         for chunk in rt.player_blocks.take_initial_sync_chunks() {
-                            let _ = rt.transport.send_net_event(
-                                americasm_proto::EVENT_PLAYER_BLOCK_SYNC,
-                                &chunk,
-                            );
+                            let _ = rt
+                                .transport
+                                .send_net_event(americasm_proto::EVENT_PLAYER_BLOCK_SYNC, &chunk);
                         }
                         crate::settings_tabs::pages::set_page(
                             rt.player_blocks.build_settings_page(),
@@ -7080,8 +7510,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                     }
                     continue;
                 }
-                if sender_id == PlayerId::SERVER
-                    && name == americasm_proto::EVENT_PLAYER_BLOCK_SYNC
+                if sender_id == PlayerId::SERVER && name == americasm_proto::EVENT_PLAYER_BLOCK_SYNC
                 {
                     let now_unix = player_blocks_unix_secs_now();
                     if let Ok(touched) = rt
@@ -7114,12 +7543,20 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                         &payload,
                     );
                 }
+                if name == crate::projectile_sync::EVENT {
+                    if let Some(local) = rt.transport.local_player_id() {
+                        rt.projectile_sync
+                            .receive(sender_id, local, &payload, Instant::now());
+                    }
+                    continue;
+                }
                 if sender_id == PlayerId::SERVER
                     && name == americasm_proto::explosion_sync::EVENT_EXPLOSION
                 {
                     if let Ok(report) =
                         americasm_proto::explosion_sync::ExplosionReport::decode(&payload)
                     {
+                        rt.projectile_sync.clear_near(report.pos, Instant::now());
                         rt.world_sync.queue_remote_explosion(report);
                     }
                     continue;
@@ -7441,11 +7878,9 @@ fn attach_nui(rt: &mut AsiRuntime) {
     if captured_hwnd != 0
         && let Some(nui_cache_dir) = rt.nui_cache_dir.clone()
     {
-        let _ = rt.resources.attach_nui_profile(
-            captured_hwnd,
-            &nui_cache_dir,
-            rt.dll_dir.as_deref(),
-        );
+        let _ =
+            rt.resources
+                .attach_nui_profile(captured_hwnd, &nui_cache_dir, rt.dll_dir.as_deref());
         let webview2_ok = matches!(
             rt.resources.nui().backend_mode(),
             NuiBackendMode::WebView2DirectComposition
@@ -7600,6 +8035,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
     if rt.transport.status() == ConnectionStatus::Connected {
         // Downloads end long before the game's script thread starts: take the batch now so a
         // server loading page covers the world and the spawn.
+        apply_server_nui_limit(rt);
         rt.resources.receive_sync_batch();
         if rt.resources.loading_screen_waits_for_nui() {
             crate::overlay_input::request_nui_attach_on_ui_thread();
@@ -7642,9 +8078,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
             );
         }
         let since_connected = connected_at.elapsed();
-        let since_attached = rt
-            .attached_at
-            .map(|att| att.max(connected_at).elapsed());
+        let since_attached = rt.attached_at.map(|att| att.max(connected_at).elapsed());
         let since_scripts = rt.scripts_seen_at.map(|t| t.elapsed());
         let thread_hooked = SCRIPT_THREAD_HOOKED.load(Ordering::Relaxed);
         let outcome = evaluate_first_tick_wait(
@@ -7692,6 +8126,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         && rt.last_script_tick.is_some()
     {
         rt.entered_world_notified = true;
+        notify_prerelease_build_once();
         // V04 / SND-02: Unmute process audio unconditionally on world entry even if the D3D12
         // overlay has not presented yet (avoid latching entered_world_notified while skipping unmute).
         crate::process_audio::set_muted(false);
@@ -7866,7 +8301,10 @@ fn update_join_progress(rt: &mut AsiRuntime, world_cap: Duration) -> bool {
         if let Some(other) = &restart {
             crate::diag_log::log(
                 "stream_restart_needed",
-                &format!("server={} still loaded from={other}", rt.last_connected_endpoint),
+                &format!(
+                    "server={} still loaded from={other}",
+                    rt.last_connected_endpoint
+                ),
             );
         }
         crate::overlay_d3d12::notify_stream_restart(restart.clone());
@@ -7874,12 +8312,33 @@ fn update_join_progress(rt: &mut AsiRuntime, world_cap: Duration) -> bool {
     }
 
     // A server that sends its own game files waits for the player's answer before the world.
-    let asking = if step == JoinStep::ResourceList || restart.is_some() {
+    let mut asking = if step == JoinStep::ResourceList || restart.is_some() {
         None
     } else {
         let prompt = rt.resources.stream_prompt();
         (prompt.files > 0 && rt.stream_answer_for_session().is_none()).then_some(prompt)
     };
+    // A player who never answers (missed the box, no cursor) would wait forever at 94% (#189):
+    // after a while the join goes on without the files, for this join only (nothing is saved).
+    rt.stream_prompt_since = asking
+        .as_ref()
+        .map(|_| rt.stream_prompt_since.unwrap_or(now));
+    if stream_consent_timed_out(rt.stream_prompt_since, now) {
+        rt.stream_answer = Some(crate::stream_consent::Choice::Skip);
+        rt.stream_prompt_since = None;
+        asking = None;
+        crate::diag_log::log(
+            "stream_consent_timeout",
+            &format!(
+                "server={} no answer; joining without its game files",
+                rt.last_connected_endpoint
+            ),
+        );
+        crate::overlay_d3d12::push_toast(
+            "Joined without this server's own game files. You will be asked again next time."
+                .into(),
+        );
+    }
     if asking != rt.stream_prompt_shown {
         if let Some(p) = &asking {
             crate::diag_log::log(
@@ -7995,6 +8454,7 @@ fn run_script_tick_inner(paused: bool) {
     tick_mark(line!());
     poll_transport_and_events(&mut rt);
     if !paused {
+        crate::script_cameras::tick(rt.transport.state_bags());
         drain_deferred_script_net_events(&mut rt);
     }
     tick_mark(line!());
@@ -8136,7 +8596,11 @@ fn run_script_tick_inner(paused: bool) {
         && compute_local_ped_slot(ped_pool_global, local_ped).is_some();
     LOCAL_PED_FOR_FIRE.store(if in_play { local_ped } else { 0 }, Ordering::Relaxed);
     crate::story_guard::set_local_player_slot(title.base + title.resolved.local_player);
-    crate::story_guard::set_local_ped(if rt.world_ready && in_play { local_ped } else { 0 });
+    crate::story_guard::set_local_ped(if rt.world_ready && in_play {
+        local_ped
+    } else {
+        0
+    });
     if rt.world_ready
         && in_play
         && crate::story_guard::local_ref_needed(local_ped)
@@ -8173,6 +8637,7 @@ fn run_script_tick_inner(paused: bool) {
                 crate::boot_guard::mark(crate::boot_guard::Stage::InWorld);
             }
             let _ = rt.world_ready_since.get_or_insert(now);
+            rt.world_ready_at = Some(now);
             crate::diag_log::log(
                 "world_ready",
                 &format!(
@@ -8455,9 +8920,8 @@ fn run_script_tick_inner(paused: bool) {
                     crate::world_sync::entity_ptr_to_native_guid(title.base, cv, veh)
                 }),
                 in_vehicle: local_veh_ptr.is_some(),
-                lights: local_veh_ptr.and_then(|veh| {
-                    crate::ability_probe::read_vehicle_lights(title.base, cv, veh)
-                }),
+                lights: local_veh_ptr
+                    .and_then(|veh| crate::ability_probe::read_vehicle_lights(title.base, cv, veh)),
             };
             crate::ability_probe::tick(input, now);
         }
@@ -8608,7 +9072,17 @@ fn run_script_tick_inner(paused: bool) {
             // No health component yet: never damaged or set, so what it reads is full.
             rt.max_health = rt.local_health;
         }
-        rt.local_armor = read_u32_safe(local_ped + ENTITY_HANDLE_OFF).and_then(|h| unsafe {
+        let handle = read_u32_safe(local_ped + ENTITY_HANDLE_OFF);
+        if let Some(percent) = rt.pending_local_armor.take()
+            && let (Some(h), Some(rva)) = (handle, title.combat_veh_sync.ped_comp_armor_get)
+        {
+            let written = unsafe { crate::ped_armor::set_ped_armor(title.base, rva, h, percent) };
+            crate::diag_log::log(
+                "script_set_armor",
+                &format!("percent={percent:.1} pieces={written}"),
+            );
+        }
+        rt.local_armor = handle.and_then(|h| unsafe {
             crate::world_sync::engine_read_ped_armor(title.base, &title.combat_veh_sync, h)
         });
         rt.dead_threshold_at = Some(now);
@@ -8642,18 +9116,22 @@ fn run_script_tick_inner(paused: bool) {
         && rt.transport.status() == ConnectionStatus::Connected
     {
         let hp = rt.local_health_server;
-        let armor = rt.local_armor;
+        let vitals = Vitals {
+            health: hp,
+            armor: rt.local_armor,
+        };
         let due = rt.last_vitals_sent.is_none_or(|(at, sent)| {
-            let since = now.saturating_duration_since(at);
-            (since >= Duration::from_millis(250) && (hp - sent).abs() >= 1.0)
-                || since >= Duration::from_secs(5)
+            crate::player_vitals::due(now.saturating_duration_since(at), sent, vitals)
         });
-        if due {
-            let payload = Vitals { health: hp, armor }.encode();
-            let _ = rt.transport.send_net_event(EVENT_VITALS, &payload);
+        if due
+            && rt
+                .transport
+                .send_net_event(EVENT_VITALS, &vitals.encode())
+                .is_ok()
+        {
             if rt
                 .last_vitals_sent
-                .is_none_or(|(_, sent)| (hp - sent).abs() >= 1.0)
+                .is_none_or(|(_, sent)| (hp - sent.health).abs() >= 1.0)
             {
                 crate::diag_log::log(
                     "vitals_sent",
@@ -8663,7 +9141,7 @@ fn run_script_tick_inner(paused: bool) {
                     ),
                 );
             }
-            rt.last_vitals_sent = Some((now, hp));
+            rt.last_vitals_sent = Some((now, vitals));
         }
     }
     tick_mark(line!());
@@ -8922,10 +9400,8 @@ fn run_script_tick_inner(paused: bool) {
         );
     }
     if let Some(died_at) = rt.env_death_at {
-        let server_downed = server_owns_local_death(
-            rt.transport.state_bags(),
-            rt.transport.local_player_id(),
-        );
+        let server_downed =
+            server_owns_local_death(rt.transport.state_bags(), rt.transport.local_player_id());
         let release_timeout = env_death_release_timeout(rt.config.switches.server_controls_respawn);
         if !rt.local_downed || server_downed || rt.pending_respawn.is_some() {
             // A server respawn/revive cleared it, or a server death/respawn resource owns it now.
@@ -9278,7 +9754,7 @@ fn run_script_tick_inner(paused: bool) {
             );
         }
         // Jason (male) / Lucia (female) movement for all local player peds (MP bases and Creator
-        // NPC bodies alike — every swapped local model receives all 7 matching protagonist
+        // NPC bodies alike â€” every swapped local model receives all 7 matching protagonist
         // `CPedModelInfo` hashes, and `apply_default_move_context` only resets walk-only boot
         // context `0xFC73_C36B` so active locomotion/aim transitions stay untouched).
         if let Some(ref lp) = local_state
@@ -9334,7 +9810,8 @@ fn run_script_tick_inner(paused: bool) {
         {
             rt.pending_body_loadout_sync = false;
             let (base, cv) = (title.base, &title.combat_veh_sync);
-            let body_items = unsafe { crate::world_sync::engine_owned_weapons(base, cv, local_ped) };
+            let body_items =
+                unsafe { crate::world_sync::engine_owned_weapons(base, cv, local_ped) };
             let mut stripped = 0usize;
             for w in &body_items {
                 if !crate::world_sync::weapon_allowed(w.hash, &rt.granted_weapons) {
@@ -9346,9 +9823,8 @@ fn run_script_tick_inner(paused: bool) {
             }
             let held_now = unsafe { engine_read_ped_weapon_hash(base, cv, handle) };
             if !crate::world_sync::weapon_allowed(held_now, &rt.granted_weapons) {
-                let _ = unsafe {
-                    crate::world_sync::engine_strip_active_weapon_clip(base, cv, handle)
-                };
+                let _ =
+                    unsafe { crate::world_sync::engine_strip_active_weapon_clip(base, cv, handle) };
                 let _ = unsafe { engine_equip_ped_weapon(base, cv, local_ped, 0) };
                 rt.held_weapon = 0;
             }
@@ -9390,9 +9866,8 @@ fn run_script_tick_inner(paused: bool) {
         }
         // WPN-01: Every-tick unowned weapon guard (do not wait up to 400 ms for the wheel poll).
         if let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF) {
-            let live_held = unsafe {
-                engine_read_ped_weapon_hash(title.base, &title.combat_veh_sync, handle)
-            };
+            let live_held =
+                unsafe { engine_read_ped_weapon_hash(title.base, &title.combat_veh_sync, handle) };
             if !crate::world_sync::weapon_allowed(live_held, &rt.granted_weapons) {
                 let _ = unsafe {
                     crate::world_sync::engine_strip_active_weapon_clip(
@@ -10029,11 +10504,28 @@ fn run_script_tick_inner(paused: bool) {
             } else {
                 lp.heading
             };
+            // The story's boot intro decides the player died ("WASTED", a fade, a hospital move)
+            // when the player's character is swapped while it runs (issues #162 and #189), so
+            // swaps wait until it is over. The player hears why once.
+            let intro_hold = story_intro_holds_swap(
+                rt.world_ready_at,
+                rt.first_local_swap_done,
+                creator_open,
+                rt.death_loop_fix.is_some(),
+                now,
+            );
+            if intro_hold && rt.world_sync.has_pending_local_model_swap() && !rt.intro_hold_told {
+                rt.intro_hold_told = true;
+                crate::overlay_d3d12::push_toast("Loading your character...".into());
+                crate::diag_log::log("story_intro_hold", "first character swap waits");
+            }
+            rt.world_sync.hold_local_model_swaps(intro_hold);
             if unsafe {
                 rt.world_sync
                     .step_local_model_swap(title, lp.pos, swap_heading, in_veh, now)
             } {
                 // `LOCAL_PLAYER` was recreated this tick; re-freeze & re-apply preview next tick.
+                rt.first_local_swap_done = true;
                 rt.complete_local_model_swap(now);
                 rt.creator_frozen_ped = 0;
                 rt.creator_preview_dirty = true;
@@ -10240,8 +10732,9 @@ fn run_script_tick_inner(paused: bool) {
                             start_landing_guard(&mut rt, title, pos, heading, now);
                             // A spot next to the base can push the player up onto a roof: then
                             // they go to the base spot, which is proven clear.
-                            let fallback = americasm_proto::NEW_CHARACTER_SPAWN
-                                .filter(|b| picked.is_none() && rt.server_join_spawn.is_none() && b.0 != pos);
+                            let fallback = americasm_proto::NEW_CHARACTER_SPAWN.filter(|b| {
+                                picked.is_none() && rt.server_join_spawn.is_none() && b.0 != pos
+                            });
                             if let Some(guard) = rt.landing_guard.as_mut() {
                                 guard.fallback = fallback;
                             }
@@ -10426,158 +10919,159 @@ fn run_script_tick_inner(paused: bool) {
         if !crate::world_sync::weapon_allowed(held, &rt.granted_weapons) {
             rt.prev_fire_key_down = false;
         } else {
-        // A firearm with the hook in: only the engine's own fire is a shot. A click it did not
-        // fire on (gun not raised, reloading, empty) hit the other player for real (12:15Z).
-        let hook_knows_weapon = rt.weapon_fire_hook.is_some()
-            && (rt.hook_fired_weapons.contains(&held)
-                || americasm_proto::game_weapons::is_firearm(held));
-        let mut hooked_shots = hooked_shots;
-        if hooked_shots > 0 && held != 0 && rt.hook_fired_weapons.insert(held) {
-            crate::diag_log::log("weapon_fire_hook_learned", &format!("weapon=0x{held:08x}"));
-            // The click way already sent this gun's first round.
-            if rt
-                .last_local_shot_at
-                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(250))
-            {
-                hooked_shots = 0;
-            }
-        }
-        // A rod, binoculars or flashlight in the hand is no weapon: its click is not a punch.
-        let fallback_fire =
-            if !hook_knows_weapon && !americasm_proto::game_weapons::is_handheld_item(held) {
-                let fire_down = poll_local_fire_input();
-                let edge = fire_down && !rt.prev_fire_key_down;
-                rt.prev_fire_key_down = fire_down;
-                edge && rt
+            // A firearm with the hook in: only the engine's own fire is a shot. A click it did not
+            // fire on (gun not raised, reloading, empty) hit the other player for real (12:15Z).
+            let hook_knows_weapon = rt.weapon_fire_hook.is_some()
+                && (rt.hook_fired_weapons.contains(&held)
+                    || americasm_proto::game_weapons::is_firearm(held));
+            let mut hooked_shots = hooked_shots;
+            if hooked_shots > 0 && held != 0 && rt.hook_fired_weapons.insert(held) {
+                crate::diag_log::log("weapon_fire_hook_learned", &format!("weapon=0x{held:08x}"));
+                // The click way already sent this gun's first round.
+                if rt
                     .last_local_shot_at
-                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(85))
-            } else {
-                false
-            };
-        if hooked_shots > 0 || fallback_fire {
-            if hooked_shots > 0 {
-                let item = americasm_proto::game_weapons::game_item_for(held);
-                if let Some(total) = rt.weapon_ammo_ledger.get_mut(&item) {
-                    *total = total.saturating_sub(i32::try_from(hooked_shots).unwrap_or(1));
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(250))
+                {
+                    hooked_shots = 0;
                 }
             }
-            rt.last_local_shot_at = Some(now);
-            rt.local_shot_seq = rt.local_shot_seq.wrapping_add(1).max(1);
-            let weapon_hash = normalize_weapon_hash(lp.weapon_hash);
-            let close_range = americasm_proto::game_weapons::is_close_range(weapon_hash);
-            let max_range = if close_range { 3.0 } else { 250.0 };
-            let (render_ms, remote_snap) =
-                crate::world_sync::build_rendered_shot_targets(&mut rt.transport);
-            let camera = crate::overlay_d3d12::read_live_camera_snapshot(
-                title.base,
-                &title.world_3d_sync,
-                false,
-            )
-            .map(|c| (c.cam_pos, c.cam_fwd));
-            let plan = crate::world_sync::plan_local_shot(
-                lp.pos,
-                lp.heading,
-                weapon_hash,
-                camera,
-                max_range,
-                &remote_snap,
-            );
-            let (origin, dir, hit) = (plan.origin, plan.dir, plan.hit);
-            let seq = rt.local_shot_seq;
-            if seq <= 50 || seq.is_multiple_of(10) {
-                let clip = (hooked_shots > 0)
-                    .then(|| read_weapon_clip_ammo(LAST_LOCAL_FIRE_WEAPON.load(Ordering::Relaxed)))
-                    .flatten();
-                crate::diag_log::log(
-                    "shot_sent",
-                    &format!(
-                        "seq={seq} weapon=0x{weapon_hash:08x} aim={} dir=[{:.2},{:.2},{:.2}] target={} hooked={hooked_shots} clip={} hook_calls={} hook_dry={}",
-                        if plan.camera_aim { "camera" } else { "body" },
-                        dir[0],
-                        dir[1],
-                        dir[2],
-                        hit.map_or(0, |(pid, _, _)| pid.raw()),
-                        clip.map_or_else(|| "-".to_owned(), |c| c.to_string()),
-                        FIRE_HOOK_CALLS.load(Ordering::Relaxed),
-                        FIRE_HOOK_DRY.load(Ordering::Relaxed),
-                    ),
-                );
-            }
-            // Another player's car in the way (copies of their cars can't take damage here):
-            // the server forwards the hit to whoever drives it.
-            let player_dist = hit.map_or(f32::INFINITY, |(_, hpos, _)| {
-                (0..3).map(|k| (hpos[k] - origin[k]).powi(2)).sum::<f32>().sqrt()
-            });
-            let car_hit = rt
-                .transport
-                .vehicles()
-                .values()
-                .filter(|v| {
-                    v.owner != local_pid
-                        && v.seat_occupants.iter().all(|&(_, pid)| pid != local_pid)
-                })
-                .filter_map(|v| {
-                    americasm_proto::vehicle_shot::ray_hits_car(
-                        origin,
-                        dir,
-                        max_range,
-                        v.pos,
-                        v.rot_quat,
-                    )
-                    .map(|(t, local)| (t, v.net_id, local))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            let hit = match car_hit {
-                Some((t, net_id, local_hit)) if t < player_dist => {
-                    let _ = rt.transport.send_vehicle_shot(
-                        &americasm_proto::vehicle_shot::VehicleShotWire {
-                            net_id,
-                            attacker: local_pid,
-                            weapon_hash,
-                            local_hit,
-                            body: 0.0,
-                            engine: 0.0,
-                            tyre: None,
-                        },
-                    );
-                    if seq <= 50 || seq.is_multiple_of(10) {
-                        crate::diag_log::log(
-                            "shot_car",
-                            &format!(
-                                "seq={seq} car={} local=[{:.2},{:.2},{:.2}] dist={t:.1}",
-                                net_id.raw(),
-                                local_hit[0],
-                                local_hit[1],
-                                local_hit[2]
-                            ),
-                        );
+            // A rod, binoculars or flashlight in the hand is no weapon: its click is not a punch.
+            let fallback_fire =
+                if !hook_knows_weapon && !americasm_proto::game_weapons::is_handheld_item(held) {
+                    let fire_down = poll_local_fire_input();
+                    let edge = fire_down && !rt.prev_fire_key_down;
+                    rt.prev_fire_key_down = fire_down;
+                    edge && rt.last_local_shot_at.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= Duration::from_millis(85)
+                    })
+                } else {
+                    false
+                };
+            if hooked_shots > 0 || fallback_fire {
+                if hooked_shots > 0 {
+                    let item = americasm_proto::game_weapons::game_item_for(held);
+                    if let Some(total) = rt.weapon_ammo_ledger.get_mut(&item) {
+                        *total = total.saturating_sub(i32::try_from(hooked_shots).unwrap_or(1));
                     }
-                    // The car stops the bullet before any player behind it.
-                    None
                 }
-                _ => hit,
-            };
-            let (claimed_target, claimed_hit_pos, headshot) = match hit {
-                Some((tid, hpos, hs)) => (Some(tid), hpos, hs),
-                None => (None, [0.0; 3], false),
-            };
-            let client_time_ms = crate::world_sync::shot_view_time_ms(
-                render_ms,
-                rt.transport.estimated_server_time_ms(),
-            );
-            let fire_ev = WeaponFireEvent {
-                shooter_id: local_pid,
-                shot_seq: rt.local_shot_seq,
-                client_time_ms,
-                weapon_hash,
-                origin,
-                dir,
-                claimed_target,
-                claimed_hit_pos,
-                headshot,
-            };
-            let _ = rt.transport.send_weapon_fire(&fire_ev);
-        }
+                rt.last_local_shot_at = Some(now);
+                rt.local_shot_seq = rt.local_shot_seq.wrapping_add(1).max(1);
+                let weapon_hash = normalize_weapon_hash(lp.weapon_hash);
+                let close_range = americasm_proto::game_weapons::is_close_range(weapon_hash);
+                let max_range = if close_range { 3.0 } else { 250.0 };
+                let (render_ms, remote_snap) =
+                    crate::world_sync::build_rendered_shot_targets(&mut rt.transport);
+                let camera = crate::overlay_d3d12::read_live_camera_snapshot(
+                    title.base,
+                    &title.world_3d_sync,
+                    false,
+                )
+                .map(|c| (c.cam_pos, c.cam_fwd));
+                let plan = crate::world_sync::plan_local_shot(
+                    lp.pos,
+                    lp.heading,
+                    weapon_hash,
+                    camera,
+                    max_range,
+                    &remote_snap,
+                );
+                let (origin, dir, hit) = (plan.origin, plan.dir, plan.hit);
+                let seq = rt.local_shot_seq;
+                if seq <= 50 || seq.is_multiple_of(10) {
+                    let clip = (hooked_shots > 0)
+                        .then(|| {
+                            read_weapon_clip_ammo(LAST_LOCAL_FIRE_WEAPON.load(Ordering::Relaxed))
+                        })
+                        .flatten();
+                    crate::diag_log::log(
+                        "shot_sent",
+                        &format!(
+                            "seq={seq} weapon=0x{weapon_hash:08x} aim={} dir=[{:.2},{:.2},{:.2}] target={} hooked={hooked_shots} clip={} hook_calls={} hook_dry={}",
+                            if plan.camera_aim { "camera" } else { "body" },
+                            dir[0],
+                            dir[1],
+                            dir[2],
+                            hit.map_or(0, |(pid, _, _)| pid.raw()),
+                            clip.map_or_else(|| "-".to_owned(), |c| c.to_string()),
+                            FIRE_HOOK_CALLS.load(Ordering::Relaxed),
+                            FIRE_HOOK_DRY.load(Ordering::Relaxed),
+                        ),
+                    );
+                }
+                // Another player's car in the way (copies of their cars can't take damage here):
+                // the server forwards the hit to whoever drives it.
+                let player_dist = hit.map_or(f32::INFINITY, |(_, hpos, _)| {
+                    (0..3)
+                        .map(|k| (hpos[k] - origin[k]).powi(2))
+                        .sum::<f32>()
+                        .sqrt()
+                });
+                let car_hit = rt
+                    .transport
+                    .vehicles()
+                    .values()
+                    .filter(|v| {
+                        v.owner != local_pid
+                            && v.seat_occupants.iter().all(|&(_, pid)| pid != local_pid)
+                    })
+                    .filter_map(|v| {
+                        americasm_proto::vehicle_shot::ray_hits_car(
+                            origin, dir, max_range, v.pos, v.rot_quat,
+                        )
+                        .map(|(t, local)| (t, v.net_id, local))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                let hit = match car_hit {
+                    Some((t, net_id, local_hit)) if t < player_dist => {
+                        let _ = rt.transport.send_vehicle_shot(
+                            &americasm_proto::vehicle_shot::VehicleShotWire {
+                                net_id,
+                                attacker: local_pid,
+                                weapon_hash,
+                                local_hit,
+                                body: 0.0,
+                                engine: 0.0,
+                                tyre: None,
+                            },
+                        );
+                        if seq <= 50 || seq.is_multiple_of(10) {
+                            crate::diag_log::log(
+                                "shot_car",
+                                &format!(
+                                    "seq={seq} car={} local=[{:.2},{:.2},{:.2}] dist={t:.1}",
+                                    net_id.raw(),
+                                    local_hit[0],
+                                    local_hit[1],
+                                    local_hit[2]
+                                ),
+                            );
+                        }
+                        // The car stops the bullet before any player behind it.
+                        None
+                    }
+                    _ => hit,
+                };
+                let (claimed_target, claimed_hit_pos, headshot) = match hit {
+                    Some((tid, hpos, hs)) => (Some(tid), hpos, hs),
+                    None => (None, [0.0; 3], false),
+                };
+                let client_time_ms = crate::world_sync::shot_view_time_ms(
+                    render_ms,
+                    rt.transport.estimated_server_time_ms(),
+                );
+                let fire_ev = WeaponFireEvent {
+                    shooter_id: local_pid,
+                    shot_seq: rt.local_shot_seq,
+                    client_time_ms,
+                    weapon_hash,
+                    origin,
+                    dir,
+                    claimed_target,
+                    claimed_hit_pos,
+                    headshot,
+                };
+                let _ = rt.transport.send_weapon_fire(&fire_ev);
+            }
         }
     }
 
@@ -10601,11 +11095,12 @@ fn run_script_tick_inner(paused: bool) {
             };
         }
         if ped_handle != 0 {
-            let _ = unsafe {
-                crate::world_sync::engine_strip_active_weapon_clip(base, cv, ped_handle)
-            };
+            let _ =
+                unsafe { crate::world_sync::engine_strip_active_weapon_clip(base, cv, ped_handle) };
         }
-        if let Some(guid) = unsafe { crate::world_sync::entity_ptr_to_native_guid(base, cv, local_ped) } {
+        if let Some(guid) =
+            unsafe { crate::world_sync::entity_ptr_to_native_guid(base, cv, local_ped) }
+        {
             let mut rm_args = crate::native_hashes::args_remove_all_ped_weapons(guid, true);
             let _ = unsafe {
                 crate::native_invoker::invoke_sync_optional(
@@ -10799,7 +11294,7 @@ fn run_script_tick_inner(paused: bool) {
                             .get_state_bag(BagTarget::Entity(veh_net_id), "veh:locked"),
                         Some(BagValue::Bool(true))
                     );
-                let mut vflags = vehicle_flags::ENGINE_ON;
+                let mut vflags = 0;
                 if locked {
                     vflags |= vehicle_flags::LOCKED;
                 }
@@ -10816,11 +11311,25 @@ fn run_script_tick_inner(paused: bool) {
                             p,
                         )
                     };
-                    vflags |= DRIVER_LIGHTS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_or_insert_default()
-                        .step(p, guid.map(|g| g.0));
+                    let mut lights = DRIVER_LIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+                    let lights = lights.get_or_insert_default();
+                    vflags |= lights.step(p, guid.map(|g| g.0));
+                    if lights.key_changed_indicators() {
+                        // SAFETY: script tick thread; `p` is the live car the player drives.
+                        unsafe {
+                            crate::world_sync::apply_vehicle_indicators_native(
+                                title.base,
+                                &title.combat_veh_sync,
+                                p,
+                                vflags,
+                            );
+                        }
+                    }
+                    if lights.engine_on() {
+                        vflags |= vehicle_flags::ENGINE_ON;
+                    }
+                } else {
+                    vflags |= vehicle_flags::ENGINE_ON;
                 }
                 // Full orientation (pitch and roll on slopes and in turns) and velocities measured
                 // from successive poses, so observers can dead-reckon and the server can relay
@@ -10865,6 +11374,25 @@ fn run_script_tick_inner(paused: bool) {
                         )
                     }
                 });
+                // Brake lights while the driver brakes; receivers light them with the light bits.
+                if inputs.is_some_and(|i| i.brake >= BRAKE_LIGHT_MIN) {
+                    vflags |= vehicle_flags::BRAKE_LIGHTS;
+                }
+                // What the car's own light keys show wins where the read is resolved: the
+                // player's indicator keys and hazards, AI and script lights, and the game's
+                // handbrake rule for brake lights.
+                if let Some(keys) = local_veh_ptr.and_then(|p| {
+                    // SAFETY: script tick thread; `p` is the live car the local player drives.
+                    unsafe {
+                        crate::world_sync::read_vehicle_light_keys(
+                            title.base,
+                            &title.combat_veh_sync,
+                            p,
+                        )
+                    }
+                }) {
+                    vflags = (vflags & !crate::world_sync::LIGHT_KEY_FLAGS) | keys;
+                }
                 let veh_state = VehicleState {
                     net_id: veh_net_id,
                     owner: local_pid,
@@ -10878,7 +11406,9 @@ fn run_script_tick_inner(paused: bool) {
                     seat_occupants,
                     inputs,
                 };
-                let _ = rt.transport.send_vehicle_state_at(&veh_state, state.tick_ms);
+                let _ = rt
+                    .transport
+                    .send_vehicle_state_at(&veh_state, state.tick_ms);
             }
             LocalVehicleReport::Park => {
                 // Let the server persist the last driven pose as a stationary car.
@@ -10902,7 +11432,7 @@ fn run_script_tick_inner(paused: bool) {
     if rt.world_ready && in_play {
         if rt.pending_despawn_all {
             rt.pending_despawn_all = false;
-        rt.pending_local_session_reset = false;
+            rt.pending_local_session_reset = false;
             for (_, native_handle) in rt.script_to_native_blips.drain() {
                 mp_blip_allowlist_remove(native_handle);
                 // SAFETY: running on main script tick thread with valid `title`.
@@ -11050,6 +11580,7 @@ fn run_script_tick_inner(paused: bool) {
             if crate::overlay_d3d12::is_overlay_active() {
                 if !rt_ref.entered_world_notified && rt_ref.join_ready {
                     rt_ref.entered_world_notified = true;
+                    notify_prerelease_build_once();
                     crate::process_audio::set_muted(false);
                     crate::overlay_d3d12::notify_entered_world();
                 }
@@ -11152,6 +11683,9 @@ fn run_script_tick_inner(paused: bool) {
                     }
                     world_markers
                 });
+                rt_ref
+                    .projectile_sync
+                    .append_markers(markers_now, &mut world_markers);
                 if let Some(cam) = los_cam {
                     crate::marker_los::with_cache(|los| {
                         let marker_ids: HashSet<u32> =
@@ -11288,15 +11822,14 @@ fn run_script_tick_inner(paused: bool) {
                     &rt_ref.scratch_remote_vehs,
                 );
                 let live_held_hash = normalize_weapon_hash(lp.weapon_hash);
-                let live_clip = read_u32_safe(local_ped + ENTITY_HANDLE_OFF).and_then(|handle| {
-                    unsafe {
+                let live_clip =
+                    read_u32_safe(local_ped + ENTITY_HANDLE_OFF).and_then(|handle| unsafe {
                         crate::world_sync::engine_read_active_weapon_clip_ammo(
                             title.base,
                             &title.combat_veh_sync,
                             handle,
                         )
-                    }
-                });
+                    });
                 let (held_weapon_name, held_weapon_clip, held_weapon_reserve) =
                     format_hud_weapon_ammo(
                         live_held_hash,
@@ -11370,10 +11903,8 @@ fn run_script_tick_inner(paused: bool) {
             // Photo mode too: E or F reaching a resource opened a shop prompt behind the camera.
             let (paused_sup, nui_sup, overlay_sup) =
                 crate::overlay_d3d12::gameplay_input_suppression_reasons();
-            let force_release_holds = paused_sup
-                || overlay_sup
-                || rt_ref.photo.is_some()
-                || rt_ref.staff.owns_camera();
+            let force_release_holds =
+                paused_sup || overlay_sup || rt_ref.photo.is_some() || rt_ref.staff.owns_camera();
             let input_suppressed = force_release_holds || nui_sup;
             if input_suppressed != rt_ref.last_input_suppressed {
                 rt_ref.last_input_suppressed = input_suppressed;
@@ -11398,6 +11929,7 @@ fn run_script_tick_inner(paused: bool) {
                 control_frame.pad_buttons,
                 control_frame.suppressed,
             );
+            poll_indicator_keys(rt_ref, input_suppressed);
             rt_ref.resources.feed_control_frame(&control_frame);
             run_script_key_mappings(rt_ref, input_suppressed, force_release_holds);
 
@@ -11431,6 +11963,12 @@ fn run_script_tick_inner(paused: bool) {
                 current_shop: None,
                 weapons: rt_ref.owned_weapons.clone(),
                 held_weapon: rt_ref.held_weapon,
+                armor: rt_ref.local_armor,
+                radio: {
+                    // The server's wheel station: installs once the game's radio is loaded.
+                    crate::custom_radio::tick(title.base, title.size);
+                    crate::game_radio::read(title.base, title.size)
+                },
                 vehicles: crate::client_resources::script_vehicles(
                     &rt_ref.scratch_remote_vehs,
                     rt_ref
@@ -11438,7 +11976,12 @@ fn run_script_tick_inner(paused: bool) {
                         .local_player_id()
                         .map(|lid| (lid, &script_lp))
                         .into_iter()
-                        .chain(rt_ref.scratch_remote_peds.iter().map(|(pid, st)| (*pid, st))),
+                        .chain(
+                            rt_ref
+                                .scratch_remote_peds
+                                .iter()
+                                .map(|(pid, st)| (*pid, st)),
+                        ),
                 ),
                 world_env: rt_ref
                     .config
@@ -11496,6 +12039,12 @@ fn run_script_tick_inner(paused: bool) {
             {
                 rt_ref.resources.ensure_screen_effects(addrs);
             }
+            if let Some(addrs) =
+                crate::vehicle_gearbox::GearboxAddrs::new(title.base, &title.combat_veh_sync)
+            {
+                rt_ref.resources.ensure_gearbox(addrs);
+            }
+            apply_server_nui_limit(rt_ref);
             let lua_started = Instant::now();
             let lua_flush = rt_ref.resources.poll_and_tick(
                 now,
@@ -11527,8 +12076,11 @@ fn run_script_tick_inner(paused: bool) {
             }
             crate::script_controls::publish_blocks(&block_masks);
             // DUIs (`CreateDui`): sprites drawn this tick and world quads, with the camera.
-            let dui_camera =
-                crate::overlay_d3d12::read_live_camera_snapshot(title.base, &title.world_3d_sync, false);
+            let dui_camera = crate::overlay_d3d12::read_live_camera_snapshot(
+                title.base,
+                &title.world_3d_sync,
+                false,
+            );
             rt_ref.resources.place_duis(dui_camera.as_ref());
             let picks = rt_ref.transport.server_addr().map(|server| {
                 crate::settings_tabs::server_tabs::saved_file(
@@ -11595,10 +12147,9 @@ fn run_script_tick_inner(paused: bool) {
                                         ScriptValue::Int(fev.event_id as i64),
                                         ScriptValue::Int(i64::from(fev.media_pos_ms)),
                                         ScriptValue::Float(f64::from(fev.progress)),
-                                        fev.countdown_step_index.map_or(
-                                            ScriptValue::Null,
-                                            |s| ScriptValue::Int(i64::from(s)),
-                                        ),
+                                        fev.countdown_step_index.map_or(ScriptValue::Null, |s| {
+                                            ScriptValue::Int(i64::from(s))
+                                        }),
                                     ],
                                 );
                                 apply_client_script_flush(rt_ref, p_flush);
@@ -11669,6 +12220,15 @@ fn run_script_tick_inner(paused: bool) {
                     control_env,
                     now,
                 );
+                if title.world_sync.is_some() {
+                    rt_ref.world_sync.sync_task_animations(
+                        title,
+                        &mut rt_ref.transport,
+                        local_ped,
+                        now,
+                    );
+                    crate::emote_clip::tick(Instant::now());
+                }
             }
             let local_drives = rt_ref.world_seat(local_veh_ptr, lp.seat_idx).drives();
             // SAFETY: running on main script tick thread with valid `title`.
@@ -11695,9 +12255,45 @@ fn run_script_tick_inner(paused: bool) {
                     &mut rt_ref.transport,
                     now,
                 );
+                let radio_on = match rt_ref.transport.state_bags().get(
+                    americasm_proto::state_bag::BagTarget::Global,
+                    "__convar:vehicle_radio",
+                ) {
+                    Some(americasm_proto::state_bag::BagValue::Str(s)) => {
+                        crate::police_quiet::convar_on(Some(s.as_str()))
+                    }
+                    Some(americasm_proto::state_bag::BagValue::Bool(b)) => *b,
+                    // On by default: only an explicit `vehicle_radio false` turns it off.
+                    _ => true,
+                };
+                crate::vehicle_radio::set_enabled(radio_on);
+                // Streamer Mode keeps the car radio quiet on purpose: neither share nor follow.
+                if !rt_ref.car_radio_suppressor.is_suppressed() {
+                    rt_ref.world_sync.sync_vehicle_radio(
+                        title,
+                        local_veh_ptr,
+                        local_drives,
+                        lp.veh_net_id,
+                        &mut rt_ref.transport,
+                        now,
+                    );
+                }
                 rt_ref
                     .world_sync
                     .sync_explosions(lp.pos, &mut rt_ref.transport, now);
+                rt_ref.world_sync.sync_world_props(
+                    title.base,
+                    &title.world_3d_sync,
+                    &mut rt_ref.transport,
+                    now,
+                );
+                rt_ref.projectile_sync.tick(
+                    &title,
+                    &mut rt_ref.transport,
+                    local_ped,
+                    local_veh_ptr.filter(|_| local_drives),
+                    now,
+                );
                 // Scripts pass these to natives next tick (other players' cars and characters).
                 let handles = rt_ref.world_sync.script_entity_handles(
                     title,
@@ -11705,6 +12301,12 @@ fn run_script_tick_inner(paused: bool) {
                     local_ped,
                     local_veh_ptr,
                     lp.veh_net_id,
+                );
+                rt_ref.vehicle_fires.sync(
+                    &handles.vehicles,
+                    local_drives.then_some(lp.veh_net_id),
+                    &mut rt_ref.transport,
+                    now,
                 );
                 rt_ref.resources.set_entity_handles(handles);
             }
@@ -11878,6 +12480,19 @@ fn run_script_tick_inner(paused: bool) {
                     resources.resource_sound_path(res, file)
                 });
             }
+            // Client scripts hear how their audio streams go (`audioStreamState`).
+            for (res, id, state, detail) in crate::script_audio::drain_stream_events() {
+                let flush = rt_ref.resources.dispatch_resource_event(
+                    &res,
+                    "audioStreamState",
+                    vec![
+                        ScriptValue::Int(i64::from(id)),
+                        ScriptValue::Str(state.to_owned()),
+                        ScriptValue::Str(detail),
+                    ],
+                );
+                apply_client_script_flush(rt_ref, flush);
+            }
 
             // Bodies for script-spawned server peds: server-owned health, hits by the local
             // player reported for the server to check, deaths seen by everyone.
@@ -11907,16 +12522,12 @@ fn run_script_tick_inner(paused: bool) {
                     rt_ref.ensure_voice_initialized();
                 }
                 // V05: report real transmitted audio state to client voice HUD on transitions.
-                let tx_now = rt_ref
-                    .voice
-                    .as_ref()
-                    .is_some_and(|v| v.status().tx_active);
+                let tx_now = rt_ref.voice.as_ref().is_some_and(|v| v.status().tx_active);
                 if tx_now != rt_ref.last_voice_tx_active {
                     rt_ref.last_voice_tx_active = tx_now;
-                    let tx_flush = rt_ref.resources.dispatch_local_event(
-                        "cta:voice:txState",
-                        vec![ScriptValue::Bool(tx_now)],
-                    );
+                    let tx_flush = rt_ref
+                        .resources
+                        .dispatch_local_event("cta:voice:txState", vec![ScriptValue::Bool(tx_now)]);
                     apply_client_script_flush(rt_ref, tx_flush);
                 }
                 note_speaker_activity(
@@ -12324,15 +12935,32 @@ extern "C" fn on_create_thread(regs: *mut HookRegs, _user: usize) {
     ffi_guard("asi::on_create_thread", (), || {
         SCRIPT_THREAD_SEEN.store(true, Ordering::Relaxed);
         SCRIPT_THREADS_ASKED.fetch_add(1, Ordering::Relaxed);
-        if !BLOCK_STORY_SCRIPTS.load(Ordering::Relaxed) || regs.is_null() {
+        let block_story = BLOCK_STORY_SCRIPTS.load(Ordering::Relaxed);
+        let story_on = crate::boot_spawn::story_script_wanted();
+        if (!block_story && !story_on) || regs.is_null() {
             return;
         }
         // SAFETY: `regs` is our valid 16-byte aligned HookRegs frame.
         let r = unsafe { &mut *regs };
         let prog_hash = r.rcx as u32;
-        if STORY_DENY_HASHES.contains(&prog_hash) || extra_denied_scripts().contains(&prog_hash) {
+        let extra: &[u32] = if block_story {
+            extra_denied_scripts()
+        } else {
+            &[]
+        };
+        if refuse_script_thread(prog_hash, block_story, story_on, extra) {
             SCRIPT_THREADS_REFUSED.fetch_add(1, Ordering::Relaxed);
             r.rcx = 0;
+            if prog_hash == STORY_RESTARTED_SCRIPT
+                && !STORY_RESTART_REFUSAL_LOGGED.swap(true, Ordering::Relaxed)
+            {
+                crate::diag_log::log(
+                    "story_scripts",
+                    &format!(
+                        "refused restart prog_hash=0x{prog_hash:08x} block_story={block_story}"
+                    ),
+                );
+            }
         }
     });
 }
@@ -12673,7 +13301,10 @@ fn discord_presence_allowed() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     *ALLOWED.get_or_init(|| {
         std::env::var("AMERICASM_DISCORD_PRESENCE").map_or(true, |v| {
-            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
         })
     })
 }
@@ -12797,8 +13428,7 @@ fn read_local_player_state_with_vehicle(
 
         // 3. Only a confirmed seat may suppress on-foot movement. The comp46 interaction
         //    target can point at a car while the player is still walking towards it.
-        let local_snap =
-            crate::world_sync::read_local_vehicle_snapshot(base, ext, ped, handle);
+        let local_snap = crate::world_sync::read_local_vehicle_snapshot(base, ext, ped, handle);
         let seated_veh = local_snap.outbound_vehicle_ptr(|veh_ptr| {
             read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_VEHICLE)
         });
@@ -12856,6 +13486,13 @@ fn read_local_player_state_with_vehicle(
         !in_vehicle && !(local_downed || engine_dead),
         Instant::now(),
     );
+    // Reloading and knocked over, for other players' copies.
+    // SAFETY: main script tick thread; the local ped's live pointer.
+    let ped_guid = unsafe { crate::world_sync::entity_ptr_to_native_guid(base, cv, ped) };
+    // SAFETY: main script tick thread; `ped_guid` is the local ped's live handle.
+    state.flags |= unsafe {
+        crate::ped_action_bits::local_bits(ped_guid, !in_vehicle && !(local_downed || engine_dead))
+    };
     (Some(state), veh_ptr_out)
 }
 
@@ -13217,7 +13854,9 @@ fn creator_waits_for_server(rt: &AsiRuntime) -> bool {
 
 fn creator_deferred_by_server(rt: &AsiRuntime) -> bool {
     matches!(
-        rt.transport.state_bags().get(BagTarget::Global, CREATOR_DEFERRED_BAG),
+        rt.transport
+            .state_bags()
+            .get(BagTarget::Global, CREATOR_DEFERRED_BAG),
         Some(BagValue::Bool(true))
     )
 }
@@ -13243,13 +13882,34 @@ fn needs_returning_player_model_swap(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn creator_body_settings_preserve_legacy_hips_and_shoulders_in_preview() {
+        let draft = CreatorAppearanceDraft {
+            ped_model: DEFAULT_RP_PED_MODEL,
+            body_hip: Some(-0.2),
+            body_shoulder: Some(0.7),
+            ..Default::default()
+        };
+        let parsed = draft_to_parsed_appearance(draft);
+        assert_eq!(
+            americasm_proto::AppearanceSetting::list_to_text(&parsed.settings),
+            "4:700,5:-200,6:-200"
+        );
+    }
+
+    #[test]
     fn platform_creator_waits_for_the_gamemode_when_deferred() {
         use americasm_proto::BagValue as V;
         assert!(!super::creator_waits(None, None));
         assert!(!super::creator_waits(Some(&V::Bool(false)), None));
         assert!(super::creator_waits(Some(&V::Bool(true)), None));
-        assert!(super::creator_waits(Some(&V::Bool(true)), Some(&V::Bool(false))));
-        assert!(!super::creator_waits(Some(&V::Bool(true)), Some(&V::Bool(true))));
+        assert!(super::creator_waits(
+            Some(&V::Bool(true)),
+            Some(&V::Bool(false))
+        ));
+        assert!(!super::creator_waits(
+            Some(&V::Bool(true)),
+            Some(&V::Bool(true))
+        ));
     }
 
     use super::*;
@@ -13263,10 +13923,26 @@ mod tests {
         assert_eq!(presence_app_id(false, Some("111"), Some("222")), None);
         let t0 = Instant::now();
         assert!(discord_presence_due(None, false, t0));
-        assert!(!discord_presence_due(Some(t0), true, t0 + Duration::from_secs(3)));
-        assert!(discord_presence_due(Some(t0), true, t0 + Duration::from_secs(4)));
-        assert!(!discord_presence_due(Some(t0), false, t0 + Duration::from_secs(14)));
-        assert!(discord_presence_due(Some(t0), false, t0 + Duration::from_secs(15)));
+        assert!(!discord_presence_due(
+            Some(t0),
+            true,
+            t0 + Duration::from_secs(3)
+        ));
+        assert!(discord_presence_due(
+            Some(t0),
+            true,
+            t0 + Duration::from_secs(4)
+        ));
+        assert!(!discord_presence_due(
+            Some(t0),
+            false,
+            t0 + Duration::from_secs(14)
+        ));
+        assert!(discord_presence_due(
+            Some(t0),
+            false,
+            t0 + Duration::from_secs(15)
+        ));
     }
 
     #[test]
@@ -14137,12 +14813,24 @@ mod tests {
         // After 90 s of Vodka shader compilation with no title attached yet, we MUST keep waiting
         // instead of hitting the 45 s HookFailed timeout!
         assert_eq!(
-            evaluate_first_tick_wait(FirstTickSource::AwaitingTitleAttach, s(90), None, None, false),
+            evaluate_first_tick_wait(
+                FirstTickSource::AwaitingTitleAttach,
+                s(90),
+                None,
+                None,
+                false
+            ),
             FirstTickWaitOutcome::KeepWaiting
         );
         // Past 240 s awaiting title attach reports GameStillLoading (never blames tick hook).
         assert_eq!(
-            evaluate_first_tick_wait(FirstTickSource::AwaitingTitleAttach, s(762), None, None, false),
+            evaluate_first_tick_wait(
+                FirstTickSource::AwaitingTitleAttach,
+                s(762),
+                None,
+                None,
+                false
+            ),
             FirstTickWaitOutcome::GameStillLoading
         );
         // Live VODKA 0.6.3 cold pipeline load (762 s / ~12.7 min) with tick + CreateThread hooks
@@ -14169,13 +14857,9 @@ mod tests {
         };
         assert!(broken_msg.contains("could not hook"));
         // Only genuinely failed hook AFTER title attach reports "could not hook" at 45 s.
-        let FirstTickWaitOutcome::GiveUp(msg) = evaluate_first_tick_wait(
-            FirstTickSource::HookFailed,
-            s(50),
-            Some(s(46)),
-            None,
-            true,
-        ) else {
+        let FirstTickWaitOutcome::GiveUp(msg) =
+            evaluate_first_tick_wait(FirstTickSource::HookFailed, s(50), Some(s(46)), None, true)
+        else {
             panic!("expected HookFailed to give up after 45 s post-attach");
         };
         assert!(msg.contains("could not hook"));
@@ -14897,9 +15581,8 @@ mod tests {
     #[test]
     fn leaving_a_server_forgets_blocked_and_sliding_steps() {
         let mut rt = AsiRuntime::new();
-        let (_, anchor) = crate::world_sync::blocked_foot_velocity(
-            [0.; 3], [0., 1.2, 0.], None, Instant::now(),
-        );
+        let (_, anchor) =
+            crate::world_sync::blocked_foot_velocity([0.; 3], [0., 1.2, 0.], None, Instant::now());
         rt.foot_anchor = Some(anchor);
         rt.foot_blocked_logged = true;
         rt.end_session_state();
@@ -15273,6 +15956,74 @@ mod tests {
             assert!(!rt.active_speakers.contains_key(&pid));
             assert!(rt.active_speakers.contains_key(&other));
         }
+    }
+
+    #[test]
+    fn an_unanswered_stream_question_lets_the_join_go_on() {
+        let asked = Instant::now();
+        assert!(!stream_consent_timed_out(
+            None,
+            asked + STREAM_CONSENT_TIMEOUT
+        ));
+        assert!(!stream_consent_timed_out(
+            Some(asked),
+            asked + Duration::from_secs(59)
+        ));
+        assert!(stream_consent_timed_out(
+            Some(asked),
+            asked + STREAM_CONSENT_TIMEOUT
+        ));
+    }
+
+    #[test]
+    fn only_the_first_character_swap_waits_for_the_story_intro() {
+        let ready = Instant::now();
+        let later = ready + Duration::from_secs(49);
+        assert!(!story_intro_holds_swap(None, false, false, false, ready));
+        assert!(story_intro_holds_swap(
+            Some(ready),
+            false,
+            false,
+            false,
+            ready
+        ));
+        assert!(story_intro_holds_swap(
+            Some(ready),
+            false,
+            false,
+            false,
+            later
+        ));
+        let after = ready + STORY_INTRO_HOLD;
+        assert!(!story_intro_holds_swap(
+            Some(ready),
+            false,
+            false,
+            false,
+            after
+        ));
+        // A later swap, the Creator and the death fixes never wait.
+        assert!(!story_intro_holds_swap(
+            Some(ready),
+            true,
+            false,
+            false,
+            later
+        ));
+        assert!(!story_intro_holds_swap(
+            Some(ready),
+            false,
+            true,
+            false,
+            later
+        ));
+        assert!(!story_intro_holds_swap(
+            Some(ready),
+            false,
+            false,
+            true,
+            later
+        ));
     }
 
     #[test]
@@ -15716,6 +16467,34 @@ mod tests {
     }
 
     #[test]
+    fn streamreset_forgets_only_the_current_server_for_the_next_join() {
+        use crate::stream_consent::{Choice, ConsentStore};
+        let dir = std::env::temp_dir().join(format!("am-reset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rt = AsiRuntime::new();
+        rt.last_connected_endpoint = "Play.Example.com:30120".into();
+        rt.stream_consent = Some(ConsentStore::load(&dir));
+        rt.stream_consent_store()
+            .set("other.example:30120", Choice::Allow);
+        for choice in [Choice::Skip, Choice::Allow] {
+            rt.stream_consent_store()
+                .set("play.example.com:30120", choice);
+            rt.stream_answer = Some(choice);
+            send_chat_line(&mut rt, "/StreamReset", true);
+            assert_eq!(rt.stream_answer, Some(choice));
+            assert!(rt.pending_console_commands.is_empty());
+            assert_eq!(
+                rt.stream_consent_store().get("play.example.com:30120"),
+                None
+            );
+            let saved = ConsentStore::load(&dir);
+            assert_eq!(saved.get("play.example.com:30120"), None);
+            assert_eq!(saved.get("other.example:30120"), Some(Choice::Allow));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn switching_servers_tears_down_the_old_session() {
         let mut rt = AsiRuntime::new();
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -15901,8 +16680,63 @@ mod tests {
 
     #[test]
     fn nonfatal_tick_hook_fallback_completes_lmp2_aead_handshake_and_writes_diag_log() {
-        let tmp =
-            std::env::temp_dir().join(format!("cta_asi_tick_fallback_{}", std::process::id()));
+        with_connected_fallback("tick_fallback", |_, _| {});
+    }
+
+    #[test]
+    fn server_removal_retires_the_driver_while_snapshot_gaps_do_not() {
+        with_connected_fallback("driver_removal", |rt, send| {
+            let id = NetEntityId(19);
+            let ptr = 0x5080;
+            let mut state = PlayerState {
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 0,
+                veh_model: 0x2134,
+                ..PlayerState::default()
+            };
+            let now = Instant::now();
+            rt.local_driven_veh = Some((state.veh_model, id, now, ptr));
+            let _ = rt.prepare_local_frame(&mut state, Some(ptr), Some(id), now);
+            assert!(rt.world_seat(Some(ptr), 0).drives());
+            assert_eq!(
+                rt.correction_vehicle(Some(ptr), Some(&state), Some(id)),
+                Some(ptr)
+            );
+            let before = rt.transport.rx_wire_packets();
+            send(ReliableMsg::NetEvent {
+                sender_id: PlayerId::SERVER,
+                target: americasm_proto::EventTarget::Player(PlayerId(42)),
+                name: americasm_proto::EVENT_VEHICLE_REMOVED.to_owned(),
+                payload: americasm_proto::encode_vehicle_removed(20, &[id]),
+            });
+            for _ in 0..20 {
+                poll_transport_and_events(rt);
+                if rt.transport.rx_wire_packets() > before {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(rt.transport.rx_wire_packets() > before);
+            let next = now + Duration::from_millis(100);
+            assert_eq!(
+                rt.correction_vehicle(Some(ptr), Some(&state), Some(id)),
+                None
+            );
+            let report = rt.prepare_local_frame(&mut state, Some(ptr), Some(id), next);
+            let seat = rt.world_seat(Some(ptr), 0);
+            assert!(!seat.drives(), "the stale-car pass must unseat this driver");
+            assert_eq!(seat.index(), 0, "protect the seat until native exit");
+            assert!(report.is_none(), "never register the deleted body again");
+            assert!(rt.local_driven_veh.is_none(), "do not park it on exit");
+            assert!(rt.world_seat(Some(0x7020), 0).drives());
+        });
+    }
+
+    fn with_connected_fallback(
+        tag: &str,
+        exercise: impl FnOnce(&mut AsiRuntime, &mut dyn FnMut(ReliableMsg)),
+    ) {
+        let tmp = std::env::temp_dir().join(format!("cta_asi_{tag}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -16037,6 +16871,20 @@ mod tests {
         assert!(log_contents.contains("tick_hook: fallback_bg_poll"));
         assert!(log_contents.contains("connected: pid=42 server='DropIn Test' encrypted=true"));
 
+        exercise(&mut rt, &mut |msg| {
+            let packet = Packet {
+                header: PacketHeader {
+                    seq: 2,
+                    ..welcome_pkt.header
+                },
+                payload: PacketPayload::Reliable(msg),
+            };
+            let mut encrypted = Vec::new();
+            cipher
+                .encrypt_into(&encode_packet(&packet).unwrap(), &mut encrypted)
+                .unwrap();
+            srv_sock.send_to(&encrypted, cli_addr).unwrap();
+        });
         rt.transport.disconnect("test cleanup");
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -16311,9 +17159,15 @@ mod f06_production_wiring_tests {
         // 3. F8 console `block 2 voice` mutates ClientBlockManager, mutes LiveAudioEngine, and writes disk!
         handle_player_block_console_command(&mut rt, "block", "2 voice");
         assert!(rt.player_blocks.should_block_voice(PlayerId(2)));
-        assert!(!rt.player_blocks.should_block_text(americasm_proto::MessageOrigin::Player(PlayerId(2))));
+        assert!(
+            !rt.player_blocks
+                .should_block_text(americasm_proto::MessageOrigin::Player(PlayerId(2)))
+        );
         assert_eq!(
-            rt.voice.as_ref().unwrap().player_effective_gain(PlayerId(2)),
+            rt.voice
+                .as_ref()
+                .unwrap()
+                .player_effective_gain(PlayerId(2)),
             0.0
         );
         assert!(
@@ -16358,7 +17212,8 @@ mod f06_production_wiring_tests {
         assert!(
             outbound_nui
                 .iter()
-                .any(|(res, msg)| res == "americasm-core-ui" && msg.contains("\"type\":\"blocks:state\"")),
+                .any(|(res, msg)| res == "americasm-core-ui"
+                    && msg.contains("\"type\":\"blocks:state\"")),
             "scoreboard NUI toggle must push refreshed blocks:state back to americasm-core-ui"
         );
 
@@ -16382,7 +17237,11 @@ mod f06_production_wiring_tests {
                 .should_block_text(americasm_proto::MessageOrigin::Player(PlayerId(2)))
         );
         assert!(
-            rt.voice.as_ref().unwrap().player_effective_gain(PlayerId(2)) > 0.0
+            rt.voice
+                .as_ref()
+                .unwrap()
+                .player_effective_gain(PlayerId(2))
+                > 0.0
         );
 
         // 6. Re-block Bob by name via F8, then disconnect PlayerId(2) (`ClientEvent::PlayerLeft`):
@@ -16398,7 +17257,11 @@ mod f06_production_wiring_tests {
         );
         assert!(!rt.player_blocks.should_block_voice(PlayerId(2)));
         assert!(
-            rt.voice.as_ref().unwrap().player_effective_gain(PlayerId(2)) > 0.0
+            rt.voice
+                .as_ref()
+                .unwrap()
+                .player_effective_gain(PlayerId(2))
+                > 0.0
         );
 
         let charlie_roster = americasm_proto::encode_block_roster_chunks(
@@ -16431,7 +17294,8 @@ mod f06_production_wiring_tests {
         );
 
         // 7. Reconnect reloads persisted `<data-mp>\player_blocks.json` from disk cleanly!
-        let (reloaded, report) = crate::player_blocks::ClientBlockManager::load_or_default(&data_dir);
+        let (reloaded, report) =
+            crate::player_blocks::ClientBlockManager::load_or_default(&data_dir);
         assert_eq!(report.loaded_entries, 1);
         assert_eq!(
             reloaded
@@ -16454,8 +17318,10 @@ mod f06_production_wiring_tests {
         let server_pk = [0x99u8; 32];
         let scope = americasm_proto::ServerBlockScope::from_server_pubkey(&server_pk);
         let secret = americasm_proto::ServerBlockSecret::generate().unwrap();
-        let alice_oid = secret.derive_opaque_id(americasm_proto::PlayerIdentity::generate().unwrap().id());
-        let bob_oid = secret.derive_opaque_id(americasm_proto::PlayerIdentity::generate().unwrap().id());
+        let alice_oid =
+            secret.derive_opaque_id(americasm_proto::PlayerIdentity::generate().unwrap().id());
+        let bob_oid =
+            secret.derive_opaque_id(americasm_proto::PlayerIdentity::generate().unwrap().id());
 
         let (mut mgr, _) = crate::player_blocks::ClientBlockManager::load_or_default(&data_dir);
         mgr.on_connected(scope, PlayerId(1));
@@ -16466,7 +17332,13 @@ mod f06_production_wiring_tests {
         // Exercise all three real production dispatchers (`F8`, `Scoreboard NUI`, `Settings`).
         handle_player_block_console_command(&mut rt, "block", "2 voice");
         assert!(rt.player_blocks.should_block_voice(PlayerId(2)));
-        assert_eq!(rt.voice.as_ref().unwrap().player_effective_gain(PlayerId(2)), 0.0);
+        assert_eq!(
+            rt.voice
+                .as_ref()
+                .unwrap()
+                .player_effective_gain(PlayerId(2)),
+            0.0
+        );
 
         handle_player_block_nui_callback(&mut rt, "blocks:toggleText", PlayerId(2));
         assert!(
@@ -16482,8 +17354,17 @@ mod f06_production_wiring_tests {
         clear_cell.fetch_add(1, Ordering::Relaxed);
         drain_player_block_settings_changes(&mut rt);
         assert!(!rt.player_blocks.should_block_voice(PlayerId(2)));
-        assert!(!rt.player_blocks.should_block_text(americasm_proto::MessageOrigin::Player(PlayerId(2))));
-        assert!(rt.voice.as_ref().unwrap().player_effective_gain(PlayerId(2)) > 0.0);
+        assert!(
+            !rt.player_blocks
+                .should_block_text(americasm_proto::MessageOrigin::Player(PlayerId(2)))
+        );
+        assert!(
+            rt.voice
+                .as_ref()
+                .unwrap()
+                .player_effective_gain(PlayerId(2))
+                > 0.0
+        );
 
         // Verify NUI playerId JSON parser handles int, string, snake_case, and rejects invalid/0.
         assert_eq!(
@@ -16571,11 +17452,15 @@ mod f06_production_wiring_tests {
         assert!(!gate.should_sample(true, 5_000, 100_000));
 
         // SP-dormant guard: `install_with_pdata(..., mp_enabled = false)` must stay inert.
-        assert!(unsafe { crate::native_invoker::NativeInvoker::install_with_pdata(0, 0, None, false) }.is_none());
+        assert!(
+            unsafe { crate::native_invoker::NativeInvoker::install_with_pdata(0, 0, None, false) }
+                .is_none()
+        );
     }
 
     #[test]
-    fn fill_speaker_cabin_states_keeps_same_vehicle_passengers_clear_and_muffles_external_speakers() {
+    fn fill_speaker_cabin_states_keeps_same_vehicle_passengers_clear_and_muffles_external_speakers()
+    {
         let mut cabins = HashMap::new();
         let same_car_pid = PlayerId(11);
         let outside_pid = PlayerId(12);
@@ -16635,7 +17520,10 @@ mod f06_production_wiring_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let reg = americasm_hook::global_registry();
-        let _slot = reg.register("v3_detach_test_hook", americasm_hook::HookCriticality::NonCritical);
+        let _slot = reg.register(
+            "v3_detach_test_hook",
+            americasm_hook::HookCriticality::NonCritical,
+        );
         assert!(
             reg.snapshots()
                 .iter()
@@ -16723,22 +17611,32 @@ mod f06_production_wiring_tests {
             }],
         );
         assert!(rt.lmp3_negotiated);
-        assert!(rt.negotiated_lmp3_caps.contains(Lmp3Capabilities::V3_SCOPED_STATE_BAGS));
-        assert!(rt.negotiated_lmp3_caps.contains(Lmp3Capabilities::V3_ENTITY_SPAWN_ACK));
         assert!(
-            rt.negotiated_lmp3_caps.contains(Lmp3Capabilities::V3_OWNERSHIP_EPOCH),
+            rt.negotiated_lmp3_caps
+                .contains(Lmp3Capabilities::V3_SCOPED_STATE_BAGS)
+        );
+        assert!(
+            rt.negotiated_lmp3_caps
+                .contains(Lmp3Capabilities::V3_ENTITY_SPAWN_ACK)
+        );
+        assert!(
+            rt.negotiated_lmp3_caps
+                .contains(Lmp3Capabilities::V3_OWNERSHIP_EPOCH),
             "client must negotiate wired V3_OWNERSHIP_EPOCH bit"
         );
         assert!(
-            rt.negotiated_lmp3_caps.contains(Lmp3Capabilities::V3_VEHICLE_TIMESTAMP),
+            rt.negotiated_lmp3_caps
+                .contains(Lmp3Capabilities::V3_VEHICLE_TIMESTAMP),
             "client must negotiate wired V3_VEHICLE_TIMESTAMP bit"
         );
         assert!(
-            rt.negotiated_lmp3_caps.contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED),
+            rt.negotiated_lmp3_caps
+                .contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED),
             "client must negotiate V3_VEHICLE_EXTENDED now that car condition sync is wired"
         );
         assert!(
-            !rt.negotiated_lmp3_caps.contains(Lmp3Capabilities::V3_SHARED_NPCS),
+            !rt.negotiated_lmp3_caps
+                .contains(Lmp3Capabilities::V3_SHARED_NPCS),
             "V3_SHARED_NPCS must remain OFF by default until live 2-client verification passes"
         );
         // Buffered ACKs were drained & flushed on `EVENT_LMP3_ACK`!
@@ -16867,10 +17765,7 @@ mod f06_production_wiring_tests {
 
         // 2. `connect_transport_unlocked_with_priority_token` succeeds with a saved token inside
         // an SP-isolated data-mp temp directory.
-        let tmp = std::env::temp_dir().join(format!(
-            "am_r2_prio_tok_{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("am_r2_prio_tok_{}", std::process::id()));
         let mp_dir = tmp.join("data-mp");
         let _ = fs::create_dir_all(&mp_dir);
         let key_path = mp_dir.join("identity.key");
@@ -16949,12 +17844,8 @@ mod f06_production_wiring_tests {
             100,
         );
         let raw_log = r"exception rva=0x2215c user=C:\Users\Alice Smith\AppData player=SecretNick";
-        let bundle = build_symbolized_crash_bundle(
-            raw_log,
-            Some(&stall),
-            &syms,
-            &["SecretNick".to_owned()],
-        );
+        let bundle =
+            build_symbolized_crash_bundle(raw_log, Some(&stall), &syms, &["SecretNick".to_owned()]);
         assert_eq!(
             bundle.primary_bucket,
             crate::crash_bundle::SubsystemBucket::HostCore
@@ -16982,13 +17873,24 @@ mod f06_production_wiring_tests {
     fn p1_5_returning_mp_base_player_triggers_one_shot_reswap_if_boot_missed_protagonist_ptrs() {
         let model = DEFAULT_RP_PED_MODEL;
         // Boot upgraded model before spawn -> no redundant swap needed for matching saved model.
-        assert!(!needs_returning_player_model_swap(model, model, true, false));
+        assert!(!needs_returning_player_model_swap(
+            model, model, true, false
+        ));
         // Boot ran before Lucia/Jason ptrs were ready -> triggers one-shot re-swap even when matching!
-        assert!(needs_returning_player_model_swap(model, model, false, false));
+        assert!(needs_returning_player_model_swap(
+            model, model, false, false
+        ));
         // Once the one-shot re-swap has been queued, it does not loop.
-        assert!(!needs_returning_player_model_swap(model, model, false, true));
+        assert!(!needs_returning_player_model_swap(
+            model, model, false, true
+        ));
         // Different saved model always swaps.
-        assert!(needs_returning_player_model_swap(model, model ^ 1, true, true));
+        assert!(needs_returning_player_model_swap(
+            model,
+            model ^ 1,
+            true,
+            true
+        ));
         // Zero saved model never swaps.
         assert!(!needs_returning_player_model_swap(model, 0, false, false));
     }
@@ -17094,5 +17996,154 @@ mod f06_production_wiring_tests {
                 "phase={phase}: 180 ms AfterRead hitch observer spike {peak_cm:.2} cm >= 12.0 cm"
             );
         }
+    }
+
+    #[test]
+    fn quit_sequence_posts_close_waits_and_falls_back_to_hard_terminate() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        run_quit_sequence(
+            QuitTarget {
+                hwnd: 0x1234,
+                reason: Some("closing browser"),
+                graceful_wait: Duration::from_millis(400),
+            },
+            || steps.borrow_mut().push("clean_exit".to_owned()),
+            |r| steps.borrow_mut().push(format!("disconnect:{r}")),
+            || steps.borrow_mut().push("detach".to_owned()),
+            |h| {
+                steps.borrow_mut().push(format!("post_close:0x{h:x}"));
+                true
+            },
+            |d| {
+                steps
+                    .borrow_mut()
+                    .push(format!("sleep:{}ms", d.as_millis()))
+            },
+            |code| steps.borrow_mut().push(format!("terminate:{code}")),
+        );
+        assert_eq!(
+            *steps.borrow(),
+            vec![
+                "clean_exit",
+                "disconnect:closing browser",
+                "detach",
+                "post_close:0x1234",
+                "sleep:400ms",
+                "terminate:0",
+            ]
+        );
+    }
+
+    #[test]
+    fn quit_sequence_skips_graceful_wait_when_no_hwnd_or_close_fails() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        run_quit_sequence(
+            QuitTarget {
+                hwnd: 0,
+                reason: None,
+                graceful_wait: Duration::from_millis(400),
+            },
+            || steps.borrow_mut().push("clean_exit"),
+            |_| steps.borrow_mut().push("disconnect"),
+            || steps.borrow_mut().push("detach"),
+            |_| {
+                steps.borrow_mut().push("post_close");
+                true
+            },
+            |_| steps.borrow_mut().push("sleep"),
+            |_| steps.borrow_mut().push("terminate"),
+        );
+        assert_eq!(*steps.borrow(), vec!["clean_exit", "detach", "terminate"]);
+
+        let steps2 = std::cell::RefCell::new(Vec::new());
+        run_quit_sequence(
+            QuitTarget {
+                hwnd: 0x5678,
+                reason: None,
+                graceful_wait: Duration::from_millis(400),
+            },
+            || steps2.borrow_mut().push("clean_exit"),
+            |_| steps2.borrow_mut().push("disconnect"),
+            || steps2.borrow_mut().push("detach"),
+            |_| {
+                steps2.borrow_mut().push("post_close");
+                false
+            },
+            |_| steps2.borrow_mut().push("sleep"),
+            |_| steps2.borrow_mut().push("terminate"),
+        );
+        assert_eq!(
+            *steps2.borrow(),
+            vec!["clean_exit", "detach", "post_close", "terminate"]
+        );
+    }
+
+    #[test]
+    fn quit_watchdog_fires_hard_terminate_when_shutdown_stalls() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        arm_quit_watchdog(Duration::from_millis(30), move |code| {
+            let _ = tx.send(code);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(0),
+            "quit watchdog must trigger hard termination even if detach stalls"
+        );
+    }
+
+    #[test]
+    fn record_script_tick_heartbeat_updates_registered_tid_across_worker_threads() {
+        use std::sync::mpsc;
+
+        crate::native_invoker::clear_script_main_thread();
+
+        // Keep worker A alive while worker B ticks so the OS cannot recycle worker A's TID.
+        let (a_done_tx, a_done_rx) = mpsc::channel();
+        let (a_release_tx, a_release_rx) = mpsc::channel();
+        let worker_a = std::thread::spawn(move || {
+            record_script_tick_heartbeat();
+            let tid = crate::native_invoker::script_main_thread_id();
+            let on = crate::native_invoker::is_on_script_main_thread();
+            a_done_tx.send((tid, on)).expect("send worker A result");
+            let _ = a_release_rx.recv();
+        });
+        let (tid_a, on_a) = a_done_rx.recv().expect("recv worker A result");
+        assert_ne!(tid_a, 0);
+        assert!(on_a);
+
+        // Tick 2 is dispatched by RAGE9's fiber/worker pool on a different OS thread B:
+        // the heartbeat must update SCRIPT_MAIN_TID so synchronous native calls do not fail
+        // with `SyncInvokeError::WrongThread`.
+        let (b_done_tx, b_done_rx) = mpsc::channel();
+        let (b_release_tx, b_release_rx) = mpsc::channel();
+        let worker_b = std::thread::spawn(move || {
+            record_script_tick_heartbeat();
+            let tid = crate::native_invoker::script_main_thread_id();
+            let on = crate::native_invoker::is_on_script_main_thread();
+            b_done_tx.send((tid, on)).expect("send worker B result");
+            let _ = b_release_rx.recv();
+        });
+        let (tid_b, on_b) = b_done_rx.recv().expect("recv worker B result");
+        assert_ne!(tid_b, 0);
+        assert_ne!(
+            tid_a, tid_b,
+            "concurrent OS worker threads have distinct TIDs"
+        );
+        assert!(
+            on_b,
+            "current script-tick worker thread B must be authorized"
+        );
+
+        // An unrelated background thread C that never ran a script tick stays unauthorized.
+        let on_c = std::thread::spawn(crate::native_invoker::is_on_script_main_thread)
+            .join()
+            .expect("worker C joined");
+        assert!(!on_c, "unrelated background thread must remain rejected");
+
+        let _ = a_release_tx.send(());
+        let _ = b_release_tx.send(());
+        worker_a.join().expect("worker A joined");
+        worker_b.join().expect("worker B joined");
+        crate::native_invoker::clear_script_main_thread();
     }
 }

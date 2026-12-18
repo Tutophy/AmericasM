@@ -14,6 +14,7 @@ pub mod connect_page;
 pub mod db;
 pub mod economy;
 pub mod entity_authority;
+pub mod facets;
 pub mod fanout_pool;
 pub mod hot_reload;
 pub mod http_fetch;
@@ -80,7 +81,7 @@ pub use character_store::{CHARACTER_BAG_KEY, CharacterRecord, CharacterStore, de
 pub use config::{
     AntiCheatConfig, BlipMode, DEFAULT_ADMIN_TOKEN_FILE, DEFAULT_CLIENT_TIMEOUT_MS,
     DEFAULT_MAX_EGRESS_BYTES_PER_SEC, DEFAULT_SERVER_TOML, DEFAULT_TICK_RATE_HZ,
-    DEFAULT_WEB_PANEL_BIND, MAX_ALLOWED_CLIENT_BUILDS, OneSyncPopulationMode, ServerConfig,
+    DEFAULT_WEB_PANEL_BIND, MAX_ALLOWED_CLIENT_BUILDS, MAX_SERVER_NAME_BYTES, OneSyncPopulationMode, ServerConfig,
     ServerVisibility, SetupWizardConfig, WorldPreset, derive_asset_http_bind,
     ensure_admin_token_file, format_port_forwarding_hint, format_startup_summary_card,
     format_startup_summary_card_with_asset_port, generate_admin_token, parse_anticheat_action,

@@ -835,6 +835,12 @@ fn estimate_reliable_msg_bytes(msg: &ReliableMsg) -> usize {
             64 + m.resource.len() + m.files.iter().map(|f| 48 + f.path.len()).sum::<usize>()
         }
         ReliableMsg::ForceTeleport(tp) => 32 + tp.reason.len(),
+        ReliableMsg::Facets(deltas) => {
+            8 + deltas
+                .iter()
+                .map(crate::facet::FacetDelta::wire_len)
+                .sum::<usize>()
+        }
         ReliableMsg::CharacterResult(res) => 64 + res.reason.len(),
         ReliableMsg::CharacterCreate(_)
         | ReliableMsg::AnimSync(_)

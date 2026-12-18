@@ -10,6 +10,12 @@
   const $ = (id) => document.getElementById(id);
   const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 
+  function asList(value) {
+    if (Array.isArray(value)) return value;
+    if (value && typeof value === "object") return Object.values(value);
+    return [];
+  }
+
   function post(callback, payload) {
     const envelope = { callback: callback, reqId: reqId++, payload: payload || {} };
     if (window.parent && window.parent !== window) {
@@ -43,7 +49,7 @@
 
   function rankSelect(below, selected) {
     const s = el("select", "select");
-    state.data.ranks.filter((r) => r.grade < below).forEach((r) => {
+    asList(state.data.ranks).filter((r) => r.grade < below).forEach((r) => {
       const o = el("option", "", r.label);
       o.value = String(r.grade);
       if (r.grade === selected) o.selected = true;
@@ -53,7 +59,7 @@
   }
 
   function rankLabel(grade) {
-    const r = state.data.ranks.find((x) => x.grade === grade);
+    const r = asList(state.data.ranks).find((x) => x.grade === grade);
     return r ? r.label : "Rank " + grade;
   }
 
@@ -74,10 +80,13 @@
     const d = state.data;
     $("company").textContent = d.company.label;
     $("balance").textContent = money.format(d.company.balance);
+    const staff = asList(d.staff);
+    const ranks = asList(d.ranks);
+    const history = asList(d.history);
     $("h-grade").replaceChildren(...Array.from(rankSelect(d.me.grade, 0).children));
-    $("staff-count").textContent = String(d.staff.length);
+    $("staff-count").textContent = String(staff.length);
 
-    $("staff").replaceChildren(...d.staff.map((p) => {
+    $("staff").replaceChildren(...staff.map((p) => {
       const row = el("div", "row");
       const who = el("div");
       const name = el("div", "who");
@@ -103,7 +112,7 @@
     }));
 
     $("wage-note").textContent = "Paid from the company account every " + d.paydayMinutes + " minutes to staff on duty.";
-    $("wages").replaceChildren(...d.ranks.map((r) => {
+    $("wages").replaceChildren(...ranks.map((r) => {
       const row = el("div", "wage-row");
       row.appendChild(el("div", "who", r.label));
       const input = el("input", "input");
@@ -118,7 +127,7 @@
     }));
 
     const list = $("history");
-    list.replaceChildren(...(d.history || []).map((t) => {
+    list.replaceChildren(...history.map((t) => {
       const li = el("li", "tx");
       const incoming = t.kind === "deposit" || t.kind === "transfer_in";
       li.appendChild(el("div", "tx-title", t.note || t.kind));
@@ -127,7 +136,7 @@
       li.appendChild(el("div", "tx-balance", "Balance " + money.format(t.balance_after)));
       return li;
     }));
-    if (!d.history || d.history.length === 0) list.appendChild(el("li", "empty", "No company transactions yet."));
+    if (history.length === 0) list.appendChild(el("li", "empty", "No company transactions yet."));
   }
 
   function show(view) {

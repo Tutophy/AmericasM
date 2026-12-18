@@ -24,7 +24,7 @@ blake3.workspace = true
 getrandom.workspace = true
 sha2 = "0.11"
 clap.workspace = true
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
 webpki-roots = "1"
 tracing.workspace = true

@@ -1,0 +1,32 @@
+local function register(category, hash, label)
+    return Test.callServerExport("americasm-tuning", "RegisterTuningPart", "FEDCBA9876543210", category, hash, label)
+end
+local function plan(fitted, choices, model)
+    return Test.callServerExport("americasm-tuning", "PlanTune", model or "FEDCBA9876543210", fitted, choices)
+end
+Test.assert(register("wheels", "FEDCBA98", "Chrome"), "accept unsigned hashes")
+Test.assert(register("wheels", "01234567", "Steel"), "second option")
+Test.assert(not register("neon", "01234567", "Conflict"), "one category per part")
+Test.assert(not register("mods", "00000000", "Invalid"), "no null hashes")
+local build = { wheels = "FEDCBA98" }
+local diff = plan("0123456712345678", build)
+Test.assertEq(diff.remove, "01234567", "only replaced wheels are removed")
+Test.assertEq(diff.add, "FEDCBA98", "the requested part is added")
+Test.assertEq(plan("FEDCBA98", build).add, "", "reapplying does not duplicate parts")
+Test.assertEq(plan("FEDCBA98", { wheels = "-" }).remove, "FEDCBA98", "remove by category")
+Test.assert(not plan("", build, "0000000000000001").ok, "no cross-model recipes")
+Test.assert(not plan("", { neon = "FEDCBA98" }).ok, "reject forged selections")
+Test.assert(not plan("", { wheels = 42 }).ok, "reject malformed values")
+local full = {}
+for i = 1, 64 do full[i] = ("%08X"):format(i) end
+Test.assert(plan(table.concat(full), {}).ok, "a full car is valid")
+Test.assert(not plan(table.concat(full), build).ok, "respect car look capacity")
+Test.assert(not plan("12345678", { disabled = false }).ok, "reject malformed parts lists")
+local removed = plan("12345678", { disabled = "12345678" })
+Test.assertEq(removed.remove, "12345678", "remove an observed part")
+Test.assert(not plan("", { disabled = "12345678" }).ok, "cannot invent a fitted part")
+local restored = Test.callServerExport("americasm-tuning", "PlanTune", "FEDCBA9876543210", "", {}, "12345678")
+Test.assertEq(restored.add, "12345678", "restore only a previously removed part")
+Test.connectPlayer(1, "Driver")
+local ok, result = Test.awaitCallback(1, "tuning:open", 123)
+Test.assert(ok and not result.ok, "cannot tune on foot")

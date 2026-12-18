@@ -1044,6 +1044,17 @@ fn f19_redact_diagnostic_text_scrubs_key_prefixed_and_embedded_urls() {
 }
 
 #[test]
+fn f19_redact_diagnostic_text_survives_multibyte_text_after_the_scheme() {
+    use americasm_server::redact_diagnostic_text;
+
+    // The character after `http://` straddles the 8-byte offset probed for `https://`.
+    let redacted =
+        redact_diagnostic_text("connect failed: http://\u{00e9}xample.test/hook?token=SECRET_QTOK");
+    assert!(!redacted.contains("SECRET_QTOK"), "{redacted}");
+    assert!(redacted.contains("http://"), "{redacted}");
+}
+
+#[test]
 fn f16_snapshots_pruned_alongside_bounded_history() {
     use americasm_server::MAX_HISTORY_PER_RESOURCE;
 

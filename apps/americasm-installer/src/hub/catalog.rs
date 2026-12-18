@@ -47,7 +47,23 @@ fn label(text: &str) -> String {
         .collect()
 }
 
+/// Only the official directory's opaque join IDs may be opened in the browser.
+pub fn is_directory_join_link(raw: &str) -> bool {
+    raw.strip_prefix("https://americasm.tech/join/").is_some_and(|id| {
+        id.len() == 16 && id.bytes().all(|b| b"abcdefghijkmnpqrstuvwxyz23456789".contains(&b))
+    })
+}
+
+pub(super) fn directory_listings(body: &str) -> Result<Vec<ServerListing>, String> {
+    americasm_proto::parse_server_listings_with_links(body, |url| {
+        is_directory_join_link(url).then(|| url.to_owned())
+    })
+}
+
 fn accepted_endpoint(raw: &str) -> Option<String> {
+    if is_directory_join_link(raw) {
+        return Some(raw.to_owned());
+    }
     let endpoint = validate_direct_connect(raw).ok()?.endpoint;
     // Listing rows must survive the exact same normalization as the Join button.
     let target = sanitize_direct_connect_addr(&endpoint).ok()?;
@@ -137,6 +153,8 @@ fn apply_listings(
         row.description = meta.description;
         row.website = meta.website;
         row.discord = meta.discord;
+        // Set again by the directory's locales (`Update::Locales`) right after.
+        row.locale = None;
     }
 }
 
@@ -198,6 +216,7 @@ pub fn merge_discovery(
         saved.description = None;
         saved.website = None;
         saved.discord = None;
+        saved.locale = None;
         by_endpoint.insert(canonical_endpoint_key(&saved.endpoint), saved);
     }
     apply_listings(&mut by_endpoint, listings);
@@ -457,6 +476,25 @@ mod tests {
         assert_eq!(rows[0].players, Some((2, 64)));
         assert_eq!(rows[0].ping_ms, None);
         assert_ne!(rows[0].online, Some(true));
+    }
+
+    #[test]
+    fn directory_privacy_uses_only_valid_join_links_as_addresses() {
+        let link = "https://americasm.tech/join/abcdefghijkmnpqr";
+        for (url, accepted) in [
+            (link, true),
+            ("https://example.net/join/abcdefghijkmnpqr", false),
+            ("https://americasm.tech/join/../../other", false),
+        ] {
+            let body = format!(r#"[{{"name":"Private","server_id":"sid","endpoint":"","privacy":true,"join_url":"{url}","players":1,"max_players":32,"profile":"high","tags":[]}}]"#);
+            let listings = directory_listings(&body).unwrap();
+            let mut rows = Vec::new();
+            merge_discovery(&mut rows, listings, vec![]);
+            assert_eq!(rows.first().map(|row| row.endpoint.as_str()), accepted.then_some(link));
+            if let Some(row) = rows.first() {
+                assert_eq!(crate::deeplink::build_join_link(&row.endpoint), link);
+            }
+        }
     }
 
     #[test]

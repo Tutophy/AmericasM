@@ -335,6 +335,11 @@ declare function GetLocalPlayerServerId(this: void): number | undefined;
 declare function GetGroundZAt(this: void, x: number, y: number): number | undefined;
 
 /**
+ * Returns the player's language as a BCP 47 tag from their Windows settings, such as `pl-PL` or `pt-BR`, or `en-US` (English) when it cannot be read. Use it to pick a translation; it is the player's own setting, not the server's.
+ */
+declare function GetPlayerLanguage(this: void): string;
+
+/**
  * Stops the running screen effects with this hash (only in `group` when given) the way the game stops them, and returns how many it stopped. The game may start an effect again while its cause lasts.
  * @param hash - Effect hash, a "0x..." string, or the effect's name (e.g. "Player_HealthLow").
  * @param group - Only the effect played by this group (from `GetScreenEffects`).
@@ -346,6 +351,17 @@ declare function StopScreenEffect(this: void, hash: number | string, group?: num
  * @param enabled - true to keep the game's death look.
  */
 declare function SetGameDeathScreenEnabled(this: void, enabled: boolean): void;
+
+/**
+ * Returns the local player's armor from 0 to 100: the armor pieces they wear, as a share of their full value. Returns 0 when they wear no armor. Another player's armor is the `ped:armor` value of their `player:<id>` state bag.
+ */
+declare function GetPlayerArmour(this: void): number;
+
+/**
+ * Fills the armor pieces the local player wears to a value from 0 to 100 (clamped). Returns false when they wear no armor: the game cannot give armor to a player without an armor piece. Other players see the new value within a second.
+ * @param armour - Armor from 0 (empty) to 100 (full).
+ */
+declare function SetPlayerArmour(this: void, armour: number): boolean;
 
 /**
  * Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. Optional 5th and 6th arguments set the sprite and colour as SetBlipSprite and SetBlipColour do.
@@ -566,6 +582,69 @@ declare function SetDiscordRichPresenceAssetSmallText(this: void, text: string):
 declare function SetDiscordRichPresenceAction(this: void, index: number, label: string, url: string): boolean;
 
 /**
+ * Plays an internet stream (http or https, MP3 or AAC, such as an internet radio station) or an audio file the resource sends to players (.mp3, .m4a, .aac, .ogg, .wav; list it under files) for this player, decoded while it plays. Local and private network addresses are refused. Returns the stream id, or nil when the source or options are not valid. The resource hears how it goes through the local event audioStreamState(id, state, detail) with state playing, ended or error. Streams end with their resource.
+ * @param source - An http:// or https:// address, or a file path inside the resource (music/song.mp3).
+ * @param opts - volume (0.0-1.0, default 1), fadeIn (seconds), coords (vector3) or entity (a vehicle or player ped) to place it in the world, range (metres heard, default 30, at most 500).
+ */
+declare function PlayAudioStream(this: void, source: string, opts?: Record<string, any>): number | undefined;
+
+/**
+ * Fades out and ends an audio stream.
+ * @param id - The id PlayAudioStream returned.
+ */
+declare function StopAudioStream(this: void, id: number): boolean;
+
+/**
+ * Changes an audio stream's volume.
+ * @param id - The id PlayAudioStream returned.
+ * @param volume - 0.0 to 1.0.
+ */
+declare function SetAudioStreamVolume(this: void, id: number, volume: number): boolean;
+
+/**
+ * Places an audio stream at a point: it fades with distance and comes from that side. Takes x, y, z or a vector3.
+ * @param id - The id PlayAudioStream returned.
+ * @param x - X, or a vector3.
+ * @param y - Y (or the range after a vector3).
+ * @param z - Z.
+ * @param range - Metres it is heard, default 30.
+ */
+declare function SetAudioStreamCoords(this: void, id: number, x: number, y: number, z: number, range?: number): boolean;
+
+/**
+ * Makes an audio stream follow a vehicle or a player's ped. In the vehicle it plays at full volume, like the car's radio; outside it fades with distance.
+ * @param id - The id PlayAudioStream returned.
+ * @param entity - A vehicle handle or a player ped.
+ * @param range - Metres it is heard, default 30.
+ */
+declare function AttachAudioStreamToEntity(this: void, id: number, entity: number, range?: number): boolean;
+
+/**
+ * Takes an audio stream out of the world: it plays at the same level in both ears.
+ * @param id - The id PlayAudioStream returned.
+ */
+declare function DetachAudioStream(this: void, id: number): boolean;
+
+/**
+ * Reads the game's own radio for this player: { known, inVehicle, on, station, custom }. station is the playing station's name hash (0 when off); custom is true while it is the server's own station (SetCustomRadioStation). known is false when this game build's radio cannot be read. The station is known for the driver; a passenger reads 0.
+ */
+declare function GetPlayerRadioState(this: void): Record<string, any>;
+
+/**
+ * Puts the server's own 24/7 station on the game's radio wheel: name is shown on the wheel, url is a live MP3 or AAC stream (public http or https address). The stream plays through the game's own car radio (car speakers, doors, distance, the player's radio volume) and every player tunes in to the same live stream. picture is a PNG the resource ships under [stream] assets, shown on the wheel (cropped to a square, scaled to 256 x 256; 4 MB at most). Calling it again changes the name, address, volume or picture. Returns false for a bad name, address or picture path.
+ * @param name - Name on the radio wheel (48 bytes at most).
+ * @param url - Live stream address: http:// or https:// with a public host.
+ * @param volume - 0.0 to 1.0 (default 1.0), on top of the player's radio volume.
+ * @param picture - The resource's PNG for the wheel, such as "media/station.png" (listed under [stream] assets).
+ */
+declare function SetCustomRadioStation(this: void, name: string, url: string, volume?: number, picture?: string): boolean;
+
+/**
+ * Takes the server's station off the air. It stays on the wheel as "Off air" until a station is set again; it also goes quiet when the resource that set it stops.
+ */
+declare function ClearCustomRadioStation(this: void): boolean;
+
+/**
  * Invokes a server RPC callback asynchronously over reserved `__am:rpc:req` / `__am:rpc:res` with automatic 10 s timeout cleanup.
  * @param name - Registered server callback name.
  * @param cb - Client callback invoked with `(ok, payloadOrError)`.
@@ -610,6 +689,73 @@ declare function SetNuiFocus(this: void, hasFocus: boolean, hasCursor: boolean):
  * @param keepInput - True to pass game controls through while NUI is focused.
  */
 declare function SetNuiFocusKeepInput(this: void, keepInput: boolean): void;
+
+/**
+ * Sets the local player's seatbelt flag, shared with everyone through the player state bag (player:custom:seatbelt). Only a flag for dashboards and scripts: the game has no seatbelt physics. false when there is no local player.
+ * @param on - Belted or not.
+ */
+declare function SetPlayerSeatbelt(this: void, on: boolean): boolean;
+
+/**
+ * The street at a position. Gives two integers, the street name hash and the crossing street hash (0 for none). This build has no native that turns a hash into text, so match the hashes against a table of your own street names; zone names are not available yet.
+ * @param x - World x.
+ * @param y - World y.
+ * @param z - World z.
+ */
+declare function GetStreetNameAtCoord(this: void, x: number, y: number, z: number): LuaMultiReturn<[number, number]>;
+
+/**
+ * A ped's current stamina in the game's own units; divide by GetPedMaxStamina for a 0..1 bar.
+ * @param ped - A ped handle, for example PlayerPedId().
+ */
+declare function GetPedStamina(this: void, ped: number | Record<string, any>): number;
+
+/**
+ * A ped's maximum stamina in the game's own units.
+ * @param ped - A ped handle, for example PlayerPedId().
+ */
+declare function GetPedMaxStamina(this: void, ped: number | Record<string, any>): number;
+
+/**
+ * The gear a car is in: 0 is reverse, 1 the first forward gear. nil for anything that is not a car with a gearbox, and for a parked car whose gearbox the game has not woken yet (one nobody has driven); every gearbox function answers nil or false for such a car until it moves.
+ * @param vehicle - Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ */
+declare function GetVehicleGear(this: void, vehicle: number | Record<string, any>): number | undefined;
+
+/**
+ * Puts a car in a gear it has (0 is reverse). The game's own gearbox keeps shifting afterwards; set the highest gear too to hold a gear. false for a gear the car does not have. Works on the client's own copy of the car: other players do not see the change.
+ * @param vehicle - Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ * @param gear - Gear number: 0 is reverse, 1 the first forward gear.
+ */
+declare function SetVehicleGear(this: void, vehicle: number | Record<string, any>, gear: number): boolean;
+
+/**
+ * The highest gear a car shifts up to, or nil.
+ * @param vehicle - Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ */
+declare function GetVehicleHighGear(this: void, vehicle: number | Record<string, any>): number | undefined;
+
+/**
+ * Sets the highest gear a car shifts up to, with the game's own setter: a forward gear the car has, not below its lowest. A car in a higher gear shifts down to it. false otherwise. Works on the client's own copy of the car: other players do not see the change.
+ * @param vehicle - Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ * @param gear - Gear number: 0 is reverse, 1 the first forward gear.
+ */
+declare function SetVehicleHighGear(this: void, vehicle: number | Record<string, any>, gear: number): boolean;
+
+/**
+ * A gear's ratio (gear 0 is reverse), or nil for a gear the car does not have.
+ * @param vehicle - Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ * @param gear - Gear number: 0 is reverse, 1 the first forward gear.
+ */
+declare function GetVehicleGearRatio(this: void, vehicle: number | Record<string, any>, gear: number): number | undefined;
+
+/**
+ * Sets a gear's ratio: finite, not 0, at most 100 either way, and with the sign the gear has now. false otherwise. Works on the client's own copy of the car: other players do not see the change.
+ * @param vehicle - Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ * @param gear - Gear number: 0 is reverse, 1 the first forward gear.
+ * @param ratio - The new ratio.
+ */
+declare function SetVehicleGearRatio(this: void, vehicle: number | Record<string, any>, gear: number, ratio: number): boolean;
 
 /**
  * Removes a declarative 3D ground marker previously registered by this resource.
@@ -983,6 +1129,13 @@ declare function GetActiveScreenResolution(this: void): LuaMultiReturn<[number, 
  * @param physical - Ignored.
  */
 declare function GetAspectRatio(this: void, physical: boolean): number;
+
+/**
+ * Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.
+ * @param prompt - Prompt handle from UiPromptRegisterBegin.
+ * @param text - The label shown next to the button.
+ */
+declare function UiPromptSetText(this: void, prompt: number, text: string): boolean;
 
 /**
  * True when the game has a native with this hash.

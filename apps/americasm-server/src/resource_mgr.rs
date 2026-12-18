@@ -87,7 +87,7 @@ pub enum ResourceRuntimeKind {
 /// `node` lists the resources whose JavaScript runs with Node.js: they load as Lua resources
 /// (their `.js` server scripts go to Node over the Lua API), whether their manifest says
 /// `runtime = "js"` (as FiveM imports do) or `"node"`. A `"node"` resource that is not listed is
-/// refused when it loads.
+/// refused before loading unless the operator explicitly allows it.
 fn detect_resource_runtime(
     bundle: &ResourceBundle,
     node: &BTreeSet<String>,
@@ -121,7 +121,11 @@ fn detect_resource_runtime(
                 "" | "lua" => Ok(ResourceRuntimeKind::Lua),
                 "js" | "javascript" if node.contains(bundle.name()) => Ok(ResourceRuntimeKind::Lua),
                 "js" | "javascript" => Ok(ResourceRuntimeKind::Js),
-                "node" | "nodejs" => Ok(ResourceRuntimeKind::Lua),
+                "node" | "nodejs" if node.contains(bundle.name()) => Ok(ResourceRuntimeKind::Lua),
+                "node" | "nodejs" => Err(ScriptError::Runtime {
+                    resource: bundle.name().to_owned(),
+                    message: "runtime 'node' requires an entry in allow_node_resources".to_owned(),
+                }),
                 "wasm" | "webassembly" => Ok(ResourceRuntimeKind::Wasm),
                 other => Err(ScriptError::Runtime {
                     resource: bundle.name().to_owned(),
@@ -626,6 +630,10 @@ impl ResourceManager {
             .set_prepare(self.typescript.clone().catalog_step());
     }
 
+    pub(crate) fn reload_snapshot(&self) -> ResourceCatalog {
+        self.catalog.reload_snapshot(self.typescript.clone().catalog_step())
+    }
+
     /// Compiles the TypeScript of the resource in a folder, for a thread other than the game
     /// loop: a restart right after reuses the Lua.
     pub fn typescript_prewarm(&self) -> crate::hot_reload::Prewarm {
@@ -1123,10 +1131,16 @@ impl ResourceManager {
         if !self.catalog.discovered().contains_key(name) && !self.catalog.is_running(name) {
             let _ = self.catalog.refresh();
         }
-        let was_running = self.catalog.is_running(name);
+        let staged = self.catalog.stage_reload_resource(name)?;
+        self.apply_restart(name, staged)
+    }
 
-        // Stage and pre-validate replacement BEFORE retiring any active working revision.
-        let (bundle, diff) = self.catalog.stage_reload_resource(name)?;
+    pub(crate) fn apply_restart(
+        &mut self,
+        name: &str,
+        (bundle, diff): (ResourceBundle, ManifestDiff),
+    ) -> Result<ManifestDiff, ScriptError> {
+        let was_running = self.catalog.is_running(name);
         self.check_db_namespace_unique(name)?;
         // Same gate as `start()`: a hot-reload must not load tampered or never-signed code.
         self.verify_bundle_signature(&bundle, name)?;
@@ -1251,6 +1265,18 @@ impl ResourceManager {
     /// resource only.
     pub(crate) fn dispatch_event_to_resource(&mut self, resource: &str, ev: &ScriptEvent) {
         if !self.catalog.running().contains_key(resource) {
+            return;
+        }
+        if matches!(
+            self.resource_runtimes.get(resource),
+            Some(ResourceRuntimeKind::Js)
+        ) {
+            if let Err(err) = self
+                .js_runtime
+                .dispatch_event_to_resource(resource, ev, &self.host)
+            {
+                self.host.log(resource, &err.to_string());
+            }
             return;
         }
         let _ = self.runtime.dispatch_event_to_resource(resource, ev, &self.host);
@@ -1796,6 +1822,30 @@ mod tests {
         std::fs::write(dir.join("resource.toml"), toml).unwrap();
         std::fs::write(dir.join("server/main.lua"), server_lua).unwrap();
         dir
+    }
+
+    #[test]
+    fn node_runtime_requires_an_explicit_allow_list_entry() {
+        let root = make_temp_bundle_root("node_denied");
+        let dir = root.join("signed_demo");
+        for runtime in ["node", "nodejs"] {
+            std::fs::write(
+                dir.join("resource.toml"),
+                format!("[resource]\nname = 'signed_demo'\nruntime = '{runtime}'\n[scripts]\nserver = ['server/main.lua']\n"),
+            )
+            .unwrap();
+            let mut manager = ResourceManager::new(&root, LuaSandboxConfig::default());
+            let error = manager.start("signed_demo").unwrap_err().to_string();
+            assert!(error.contains("allow_node_resources"), "{error}");
+            assert!(!manager.catalog.is_running("signed_demo"));
+            let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+            let allowed = BTreeSet::from(["signed_demo".to_owned()]);
+            assert!(matches!(
+                detect_resource_runtime(&bundle, &allowed),
+                Ok(ResourceRuntimeKind::Lua)
+            ));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

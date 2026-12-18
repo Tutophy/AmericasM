@@ -1575,17 +1575,41 @@ resolve = "direct"
 offset = 0
 tier = "optional"
 
+# Expected on b99f876b: rva 0x4E258F0.
+[[signatures]]
+name = "entity_frag_inst"
+pattern = "56 48 83 EC 20 0F B6 41 30 48 89 CE 24 FE"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+# Expected on b99f876b: rva 0x2696E20.
+[[signatures]]
+name = "frag_break_all_groups"
+pattern = "41 57 41 56 41 54 56 57 55 53 48 81 EC 80 00 00 00 C5 F8 29 74 24 70 48 BF 00 00 00 00 FF FF FF FF"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
 [[signatures]]
 name = "object_pool"
 pattern = "56 57 53 48 83 EC 30 48 8B 05 ?? ?? ?? ?? 48 85 C0 74 53 44 8B 05 ?? ?? ?? ?? 8B 50 0C 48 8D 5C 24 28 48 8D 74 24 2C 48 8D 0D ?? ?? ?? ?? 48 8D 3D ?? ?? ?? ?? C7 06 04 00 00 00"
 resolve = "rip_rel32"
 disp_offset = 10
 instr_end_offset = 14
+tier = "optional"
+
+[[signatures]]
+name = "projectile_pool"
+pattern = "48 8B 35 ?? ?? ?? ?? 8B 7E 0C 85 FF 74 35"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"
 
 # Running screen effects (red death look, story filters): a linked list, next at +0x108. The
 # game's own walk of it (rva 0x5DDD20) loads the first entry and the end address.
 # Expected on b99f876b: list head rva 0xAB76268, end sentinel rva 0xAB76270.
-tier = "optional"
 [[signatures]]
 name = "screen_effect_list_head"
 pattern = "56 48 83 EC 20 48 85 C9 74 ?? 48 89 CE E8 ?? ?? ?? ?? 85 C0 7E ?? 48 8B 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 39 C1 74 ?? 48 39 F1 74 ?? 48 8B 89 08 01 00 00"
@@ -2428,12 +2452,47 @@ resolve = "direct"
 offset = 0
 tier = "sync"
 
+# fn(veh, key, set_lock, value, timer_mode, ms): sets (set_lock 1) or releases (0) one key of a
+# vehicle's light state: turn indicators, hazards, brake and reverse lights. Was named
+# veh_set_tyre_burst before the 4.0 RE.
 [[signatures]]
-name = "veh_set_tyre_burst"
+name = "veh_light_key_set"
 pattern = "41 56 56 57 55 53 48 81 EC 10 01 00 00 89 54 24 3C 44 89 CB 44 89 C7 89 D6 8B 89 9C 00 00 00 E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ??"
 resolve = "direct"
 offset = 0
 tier = "sync"
+
+# fn(light_state_comp, key) -> bool: whether one light-state key is on.
+[[signatures]]
+name = "veh_light_key_get"
+pattern = "56 48 83 EC 20 48 89 CE 89 D1 E8 ?? ?? ?? ?? 83 F8 3F"
+resolve = "direct"
+offset = 0
+tier = "cosmetic"
+
+# 4.0 dent sync (re40-deformation.md). fn(entity) -> root: the object a car's dent cage hangs off.
+[[signatures]]
+name = "deform_entity_root"
+pattern = "56 48 83 EC 20 0F B6 41 30 48 89 CE 24 FE 3C 02"
+resolve = "direct"
+offset = 0
+tier = "cosmetic"
+
+# fn(frag_inst, donor, flags) -> bool: creates a car's dent cage when it has none.
+[[signatures]]
+name = "deform_ensure"
+pattern = "41 57 41 56 56 57 53 48 83 EC 20 48 83 B9 18 01 00 00 00"
+resolve = "direct"
+offset = 0
+tier = "cosmetic"
+
+# fn(cage, src: *const [f32; 4], first: u32, count: i32): writes cage points, bumps the version.
+[[signatures]]
+name = "deform_set_points"
+pattern = "56 57 48 83 EC 28 8B 81 3C 01 00 00 48 89 CF 44 89 C1"
+resolve = "direct"
+offset = 0
+tier = "cosmetic"
 
 [[signatures]]
 name = "veh_set_window_state"
@@ -2473,6 +2532,46 @@ instr_end_offset = 58
 name = "veh_control_write"
 tier = "optional"
 pattern = "48 83 EC 38 8B 44 24 60 4D 8B 10 4C 8D 44 24 30 44 89 4C 24 20 41 89 C1 4D 89 10 E8 ?? ?? ?? ?? 90 48 83 C4 38 C3"
+resolve = "direct"
+offset = 0
+
+# A car's gearbox (vehicle_gearbox.rs). fn(handle: *const [u64; 2]) -> *mut CVehicle: the vehicle
+# behind a script handle, null for anything else (class check 0xF820AAA9); the vehicle natives
+# call it first. Expected on b99f876b: rva 0xD35050.
+[[signatures]]
+name = "veh_from_ref"
+tier = "optional"
+pattern = "56 48 83 EC 20 E8 ?? ?? ?? ?? 48 85 C0 74 1E 48 89 C6 48 8B 00 BA A9 AA 20 F8 48 89 F1 FF 50 08 84 C0 74 09"
+resolve = "direct"
+offset = 0
+
+# fn(entity_id: u32) -> *mut Comp: a vehicle's gearbox component (slot 0x10), null without one;
+# the gearbox is at +0x10 in it. _GET_NUM_AVAILABLE_VEHICLE_GEARS and
+# _SET_VEHICLE_MAXIMUM_AND_MINIMUM_GEAR use it. Expected on b99f876b: rva 0x5056860.
+[[signatures]]
+name = "veh_comp_gearbox_get"
+tier = "optional"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 04 00 75 3A 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 10 0F B7 04 48 48 3D FF FF 00 00"
+resolve = "direct"
+offset = 0
+
+# fn(gearbox, max: i32, min: i32): the setter behind _SET_VEHICLE_MAXIMUM_AND_MINIMUM_GEAR. The
+# whole body is the pattern, so it also pins the layout: gear count +0xD4, highest gear +0xD8,
+# lowest gear +0xDC, current and next gear +0xC4/+0xCC. Expected on b99f876b: rva 0x24E58A0.
+[[signatures]]
+name = "veh_gearbox_set_range"
+tier = "optional"
+pattern = "8B 81 D4 00 00 00 FF C8 39 C2 41 89 C1 44 0F 4C CA 83 FA FF 44 0F 44 C8 44 89 C0 C1 F8 1F 44 89 89 D8 00 00 00 45 89 CA C4 C2 78 F2 C0 89 81 DC 00 00 00 8B 91 C4 00 00 00 44 8B 81 CC 00 00 00"
+resolve = "direct"
+offset = 0
+
+# Layout check only: the game's top speed estimate (GET_VEHICLE_ESTIMATED_MAX_SPEED) reads the top
+# gear's ratio as ratios[count - 1], ratios at gearbox +0x28 and count at +0xD4. Expected on
+# b99f876b: rva 0x24E5BEC.
+[[signatures]]
+name = "veh_gearbox_top_speed"
+tier = "optional"
+pattern = "8B 86 D4 00 00 00 48 8B 4E 28 FF C8 C5 FA 10 04 81 C5 FA 59 46 74 C5 FA 59 46 78"
 resolve = "direct"
 offset = 0
 
@@ -3574,3 +3673,94 @@ pattern = "89 C8 25 00 00 3E 00 3D 00 00 04 00 75 3A 81 E1 FF FF 01 00 0F AF 0D 
 resolve = "direct"
 offset = 0
 tier = "cosmetic"
+
+# ---------------------------------------------------------------------------
+# Game interaction prompts for client scripts (native_prompts) and the game script that owns
+# what client scripts make (script_thread_host). All or nothing per feature.
+# ---------------------------------------------------------------------------
+
+[[signatures]]
+name = "prompt_lookup"
+pattern = "56 48 83 EC 20 E8 ?? ?? ?? ?? 48 85 C0 74 1B 4C 8B 00 48 89 C1 BA 17 F0 8A 65"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "prompt_group_desc"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38 C5 F8 29 74 24 20 48 89 D7 8B 05 ?? ?? ?? ??"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "prompt_add_group"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38 48 89 CB 48 81 C1 E0 01 00 00"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "game_string_make"
+pattern = "41 57 41 56 41 54 56 57 53 48 83 EC 28 C5 F8 57 C0 C5 F8 11 01 48 85 D2"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "game_string_free"
+pattern = "56 48 83 EC 20 80 79 0F 00 48 89 CE 78 0D"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "prompt_set_text_body"
+pattern = "56 48 83 EC 20 48 89 CE 48 81 C1 50 0B 00 00 E8 ?? ?? ?? ?? 84 C0 74 07 80 8E 24 01 00 00 02 48 89 F1 31 D2 48 83 C4 20 5E E9 ?? ?? ?? ?? CC CC B8 04 00 00 00"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "prompt_rebuild"
+pattern = "56 57 53 48 83 EC 20 48 8D 99 B0 0B 00 00"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "prompt_set_group"
+pattern = "89 91 48 0C 00 00 C3 CC"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "prompt_manager"
+pattern = "48 8B 0D ?? ?? ?? ?? 48 8D 94 24 90 00 00 00 E8 ?? ?? ?? ?? 48 8D 9C 24 78 01 00 00"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"
+
+[[signatures]]
+name = "prompt_local_player"
+pattern = "48 8B 05 ?? ?? ?? ?? C3 CC CC CC CC CC CC CC CC 41 56 56 57 53 48 83 EC 28 8B 81 48 01 00 00"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"
+
+[[signatures]]
+name = "script_handles_of_running"
+pattern = "56 48 83 EC 30 48 8D 74 24 2C 48 89 F1 E8 ?? ?? ?? ?? 8B 0E E8 ?? ?? ?? ?? 48 85 C0"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "script_thread_by_id"
+pattern = "56 48 83 EC 20 85 C9 75 08 31 C0 48 83 C4 20 5E C3 89 CE 48 8D 0D ?? ?? ?? ??"
+resolve = "direct"
+offset = 0
+tier = "optional"

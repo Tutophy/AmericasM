@@ -13,11 +13,13 @@
 //! The result travels in the existing `vehicle_flags::HEADLIGHTS` / `HIGHBEAMS` bits. Other
 //! clients light their copy with the same two natives (see [`natives_for`]).
 //!
-//! Sirens and turn indicators follow the same way, from client script calls only: the repo's
-//! control table has no siren or indicator control, so there is no input tracking for them. For
-//! the siren, `IsVehicleSirenOn` is read first when the build has it (`AMERICASM_SIREN_READ=0`
-//! turns the read off) and the tracked state is the fallback. They travel in `SIREN_LIGHTS` /
-//! `SIREN_AUDIO` and `INDICATOR_LEFT` / `INDICATOR_RIGHT`; older clients ignore the indicator bits.
+//! Sirens and turn indicators follow the same way, from client script calls: the repo's control
+//! table has no siren or indicator control. The indicators also have three keys of their own
+//! (left, right, hazard; `KeybindRegistry` actions, see [`note_indicator_press`]): a press changes
+//! the tracked indicators and the driver's game shows them. For the siren, `IsVehicleSirenOn` is
+//! read first when the build has it (`AMERICASM_SIREN_READ=0` turns the read off) and the tracked
+//! state is the fallback. They travel in `SIREN_LIGHTS` / `SIREN_AUDIO` and `INDICATOR_LEFT` /
+//! `INDICATOR_RIGHT`; older clients ignore the indicator bits.
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -26,8 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use americasm_proto::vehicle_flags;
 
 use crate::native_hashes::{
-    IS_VEHICLE_SIREN_ON, SET_EMERGENCY_VEHICLE_SIREN_STATE, SET_VEHICLE_FULLBEAM,
-    SET_VEHICLE_INDICATOR_LIGHTS, SET_VEHICLE_LIGHTS,
+    IS_VEHICLE_SIREN_ON, SET_EMERGENCY_VEHICLE_SIREN_STATE, SET_VEHICLE_ENGINE_ON,
+    SET_VEHICLE_FULLBEAM, SET_VEHICLE_INDICATOR_LIGHTS, SET_VEHICLE_LIGHTS,
 };
 
 /// `H`.
@@ -93,6 +95,34 @@ pub fn note_input(keys: &[u64; 4], pad_buttons: u32, suppressed: bool) {
     *was = down;
 }
 
+/// One of the three turn indicator keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndicatorKey {
+    Left,
+    Right,
+    Hazard,
+}
+
+/// Presses of each indicator key (left, right, hazard) since the driver's state last took them.
+static INDICATOR_PRESSES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+
+/// Counts one press of an indicator key.
+pub fn note_indicator_press(key: IndicatorKey) {
+    INDICATOR_PRESSES[key as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The indicator bits after one press of `key`. Left and right switch each other off; the hazard
+/// key puts both on, or both off when both are on.
+pub fn indicators_after_press(current: u16, key: IndicatorKey) -> u16 {
+    use vehicle_flags::{INDICATOR_LEFT as L, INDICATOR_RIGHT as R};
+    let target = match key {
+        IndicatorKey::Left => L,
+        IndicatorKey::Right => R,
+        IndicatorKey::Hazard => L | R,
+    };
+    if current & (L | R) == target { 0 } else { target }
+}
+
 /// A client script's light call on some car: its script handle and what it set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ScriptCall {
@@ -102,6 +132,7 @@ struct ScriptCall {
     siren: Option<bool>,
     /// Indicator bit and whether the call switched it on.
     indicator: Option<(u16, bool)>,
+    engine: Option<bool>,
 }
 
 static SCRIPT_CALLS: Mutex<Vec<ScriptCall>> = Mutex::new(Vec::new());
@@ -132,6 +163,9 @@ pub fn note_script_call(hash: u64, packed: &[u64]) {
             };
             ScriptCall { guid, indicator: Some((bit, packed[3] & 0xff != 0)), ..Default::default() }
         }
+        SET_VEHICLE_ENGINE_ON => {
+            ScriptCall { guid, engine: Some(packed[2] & 0xff != 0), ..Default::default() }
+        }
         _ => return,
     };
     let mut calls = SCRIPT_CALLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -149,13 +183,26 @@ pub struct DriverLights {
     /// Siren as the scripts last set it: the fallback when the game cannot be asked.
     siren: bool,
     indicators: u16,
+    /// A client script switched this car's engine off (`SetVehicleEngineOn(car, false)`).
+    engine_off: bool,
+    /// An indicator key changed the indicators in the last [`Self::step`].
+    key_changed_indicators: bool,
 }
 
 impl DriverLights {
+    /// Whether the engine runs as far as this client knows: on unless a script switched it off.
+    /// The game's own engine state has no getter on this build.
+    pub fn engine_on(&self) -> bool {
+        !self.engine_off
+    }
+
     /// Brings the setting up to date for this tick and returns the bits to send. `guid` is the
     /// car's script handle, to match script calls. A new car starts at normal.
     pub fn step(&mut self, veh_ptr: usize, guid: Option<[u64; 2]>) -> u16 {
         let mut presses = PRESSES.swap(0, Ordering::Relaxed);
+        let mut indicator_presses: [u32; 3] =
+            std::array::from_fn(|i| INDICATOR_PRESSES[i].swap(0, Ordering::Relaxed));
+        self.key_changed_indicators = false;
         let calls = std::mem::take(&mut *SCRIPT_CALLS.lock().unwrap_or_else(|e| e.into_inner()));
         if veh_ptr != self.veh_ptr {
             // Presses made on foot or in the last car do not carry over.
@@ -163,9 +210,22 @@ impl DriverLights {
             self.mode = LightMode::Normal;
             self.siren = false;
             self.indicators = 0;
+            self.engine_off = false;
             presses = 0;
+            indicator_presses = [0; 3];
         }
         let before = self.mode;
+        let indicators_before = self.indicators;
+        for (key, n) in [IndicatorKey::Left, IndicatorKey::Right, IndicatorKey::Hazard]
+            .into_iter()
+            .zip(indicator_presses)
+        {
+            // Two presses of a key cancel out, so only the parity matters.
+            for _ in 0..n % 2 {
+                self.indicators = indicators_after_press(self.indicators, key);
+            }
+        }
+        self.key_changed_indicators = self.indicators != indicators_before;
         for _ in 0..presses % 4 {
             self.mode = self.mode.stepped();
         }
@@ -176,6 +236,9 @@ impl DriverLights {
             }
             if let Some((bit, on)) = call.indicator {
                 self.indicators = if on { self.indicators | bit } else { self.indicators & !bit };
+            }
+            if let Some(on) = call.engine {
+                self.engine_off = !on;
             }
         }
         let siren = read_siren(guid).unwrap_or(self.siren);
@@ -193,13 +256,23 @@ impl DriverLights {
         self.mode.flags() | siren_flags(siren) | self.indicators
     }
 
+    /// Whether a key press changed the indicators in the last [`Self::step`]: the driver's own
+    /// game then needs them set (script calls already did it themselves).
+    pub fn key_changed_indicators(&self) -> bool {
+        self.key_changed_indicators
+    }
+
     /// On foot: the next car starts over.
     pub fn clear(&mut self) {
         self.veh_ptr = 0;
         self.mode = LightMode::Normal;
         self.siren = false;
         self.indicators = 0;
+        self.engine_off = false;
         PRESSES.store(0, Ordering::Relaxed);
+        for p in &INDICATOR_PRESSES {
+            p.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -273,6 +346,21 @@ fn apply_script_call(mode: LightMode, lights: Option<i32>, full: Option<bool>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indicator_keys_toggle_left_right_and_hazard() {
+        use IndicatorKey::*;
+        let (l, r) = (vehicle_flags::INDICATOR_LEFT, vehicle_flags::INDICATOR_RIGHT);
+        assert_eq!(indicators_after_press(0, Left), l);
+        assert_eq!(indicators_after_press(l, Left), 0);
+        assert_eq!(indicators_after_press(l, Right), r);
+        assert_eq!(indicators_after_press(r, Right), 0);
+        assert_eq!(indicators_after_press(0, Hazard), l | r);
+        assert_eq!(indicators_after_press(l | r, Hazard), 0);
+        assert_eq!(indicators_after_press(l | r, Left), l);
+        // Other flag bits never leak through.
+        assert_eq!(indicators_after_press(vehicle_flags::HEADLIGHTS, Hazard), l | r);
+    }
 
     #[test]
     fn the_control_steps_normal_off_on_high_and_back() {
@@ -377,7 +465,21 @@ mod tests {
         note_script_call(SET_VEHICLE_INDICATOR_LIGHTS, &[0x33, 0x44, 1, 0]);
         note_script_call(SET_EMERGENCY_VEHICLE_SIREN_STATE, &[0x33, 0x44, 0]);
         assert_eq!(d.step(0x2000, Some(car)), vehicle_flags::INDICATOR_RIGHT);
-        // A new car starts with both off.
+        // A script switching this car's engine off and on again; another car's call is ignored.
+        assert!(d.engine_on());
+        note_script_call(SET_VEHICLE_ENGINE_ON, &[0x99, 0x22, 0]);
+        d.step(0x2000, Some(car));
+        assert!(d.engine_on());
+        note_script_call(SET_VEHICLE_ENGINE_ON, &[0x33, 0x44, 0]);
+        d.step(0x2000, Some(car));
+        assert!(!d.engine_on());
+        note_script_call(SET_VEHICLE_ENGINE_ON, &[0x33, 0x44, 1]);
+        d.step(0x2000, Some(car));
+        assert!(d.engine_on());
+        note_script_call(SET_VEHICLE_ENGINE_ON, &[0x33, 0x44, 0]);
+        d.step(0x2000, Some(car));
+        // A new car starts with lights normal, indicators off and the engine on.
         assert_eq!(d.step(0x3000, Some([0x55, 0x66])), 0);
+        assert!(d.engine_on());
     }
 }

@@ -107,6 +107,78 @@ impl ServerPrivacy {
     }
 }
 
+/// Longest accepted locale tag in a heartbeat, in bytes.
+const MAX_LOCALE_VALUE_LEN: usize = 40;
+
+/// The server's one language, carried signed in heartbeats (`sets locale` in `server.cfg`).
+/// Optional: the directory publishes a server without it as international.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ServerLocale {
+    /// One BCP 47 tag such as `pt-BR` or `en`; empty when not set.
+    pub tag: String,
+}
+
+impl ServerLocale {
+    /// Returns `true` when no locale is set (no locale section in the digest).
+    pub fn is_default(&self) -> bool {
+        self.tag.is_empty()
+    }
+
+    /// Normalized copy. An invalid tag, or a list such as `pt-BR,en-US`, becomes no locale.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            tag: normalize_language_tag(&self.tag).unwrap_or_default(),
+        }
+    }
+
+    /// `true` when the server sets no locale.
+    pub fn is_international(&self) -> bool {
+        self.tag.is_empty()
+    }
+}
+
+/// Normalizes a BCP 47 tag: `pt_br` and `PT-br` become `pt-BR`, `zh-hant-tw` becomes
+/// `zh-Hant-TW`. Accepts `language[-Script][-REGION]` with a 2-3 letter language, a 4-letter
+/// script and a 2-letter or 3-digit region; returns `None` for anything else.
+pub fn normalize_language_tag(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > MAX_LOCALE_VALUE_LEN {
+        return None;
+    }
+    let mut parts = raw.split(['-', '_']);
+    let lang = parts.next()?;
+    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut out = lang.to_ascii_lowercase();
+    let mut seen_script = false;
+    let mut seen_region = false;
+    for part in parts {
+        if part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) && !seen_script && !seen_region {
+            seen_script = true;
+            out.push('-');
+            out.push_str(&part[..1].to_ascii_uppercase());
+            out.push_str(&part[1..].to_ascii_lowercase());
+        } else if !seen_region
+            && ((part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit())))
+        {
+            seen_region = true;
+            out.push('-');
+            out.push_str(&part.to_ascii_uppercase());
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Reads a `sets locale "pt-BR"` value: exactly one tag, normalized. Returns `None` for an
+/// invalid tag or for more than one (`"pt-BR,en-US"`): the server is then international.
+pub fn parse_server_locale(raw: &str) -> Option<String> {
+    normalize_language_tag(raw)
+}
+
 /// Public server listing served by `GET /v1/servers` on `americasm-masterlist`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ServerListing {
@@ -158,6 +230,8 @@ pub struct SignedHeartbeat {
     pub privacy_players: bool,
     /// `sv_privacy_join_epoch`: raising it regenerates the server's join ID.
     pub join_id_epoch: u32,
+    /// `sets locale`: one BCP 47 tag, empty when not set.
+    pub locale: String,
     pub signature_hex: String,
 }
 
@@ -274,6 +348,40 @@ impl SignedHeartbeat {
         privacy: ServerPrivacy,
         timestamp_unix: u64,
     ) -> Self {
+        Self::sign_with_locale(
+            identity,
+            name,
+            endpoint,
+            profile,
+            players,
+            max_players,
+            tags,
+            whitelisted,
+            metadata,
+            privacy,
+            ServerLocale::default(),
+            timestamp_unix,
+        )
+    }
+
+    /// Builds and signs a heartbeat including metadata, privacy and [`ServerLocale`].
+    ///
+    /// With an empty locale the digest is byte-for-byte identical to [`Self::sign_with_privacy`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_locale(
+        identity: &PlayerIdentity,
+        name: impl Into<String>,
+        endpoint: impl Into<String>,
+        profile: ServerProfile,
+        players: u16,
+        max_players: u16,
+        tags: Vec<String>,
+        whitelisted: bool,
+        metadata: ServerMetadata,
+        privacy: ServerPrivacy,
+        locale: ServerLocale,
+        timestamp_unix: u64,
+    ) -> Self {
         let pubkey = identity.verifying_key_bytes();
         let server_id = identity.id().as_str().to_owned();
         let ed25519_pub_hex = encode_hex(&pubkey);
@@ -291,6 +399,7 @@ impl SignedHeartbeat {
             whitelisted,
             &metadata,
             privacy,
+            &locale,
             timestamp_unix,
         );
         let sig = identity.sign(&digest);
@@ -313,6 +422,7 @@ impl SignedHeartbeat {
             privacy: privacy.hide_endpoint,
             privacy_players: privacy.hide_player_names,
             join_id_epoch: privacy.join_id_epoch,
+            locale: locale.tag,
             signature_hex: encode_hex(&sig),
         }
     }
@@ -326,6 +436,13 @@ impl SignedHeartbeat {
         }
     }
 
+    /// The signed [`ServerLocale`] as sent (not normalized: use [`ServerLocale::sanitized`]).
+    pub fn locale_settings(&self) -> ServerLocale {
+        ServerLocale {
+            tag: self.locale.clone(),
+        }
+    }
+
     /// Strictly verifies the Ed25519 signature, `cta:` ID derivation, and timestamp skew.
     pub fn verify(&self, now_unix: u64) -> Result<(), &'static str> {
         if self.name.is_empty() || self.name.len() > 128 {
@@ -336,6 +453,9 @@ impl SignedHeartbeat {
         }
         if self.tags.len() > 16 || self.tags.iter().any(|t| t.len() > 32) {
             return Err("too many or oversized tags");
+        }
+        if self.locale.len() > MAX_LOCALE_VALUE_LEN {
+            return Err("oversized locale");
         }
         let skew = now_unix.abs_diff(self.timestamp_unix);
         if skew > HEARTBEAT_MAX_SKEW_SECS {
@@ -367,6 +487,7 @@ impl SignedHeartbeat {
             self.whitelisted,
             &metadata,
             self.privacy_settings(),
+            &self.locale_settings(),
             self.timestamp_unix,
         );
         if !verify_ed25519_strict(&pubkey, &digest, &sig) {
@@ -458,6 +579,11 @@ impl SignedHeartbeat {
         if self.join_id_epoch != 0 {
             out.push_str(&format!(",\"join_id_epoch\":{}", self.join_id_epoch));
         }
+        // The locale too: only when set.
+        if !self.locale.is_empty() {
+            out.push_str(",\"locale\":");
+            push_json_str(&mut out, &self.locale);
+        }
         push_kv_str(&mut out, "signature_hex", &self.signature_hex, false);
         out.push('}');
         out
@@ -486,6 +612,7 @@ impl SignedHeartbeat {
         let mut privacy = false;
         let mut privacy_players = false;
         let mut join_id_epoch = 0u32;
+        let mut locale = String::new();
         let mut signature_hex = String::new();
 
         p.skip_ws();
@@ -527,6 +654,7 @@ impl SignedHeartbeat {
                         join_id_epoch = u32::try_from(p.read_u64()?)
                             .map_err(|_| "join_id_epoch exceeds u32::MAX".to_owned())?;
                     }
+                    "locale" => locale = p.read_string()?,
                     "signature_hex" => signature_hex = p.read_string()?,
                     _ => p.skip_value()?,
                 }
@@ -558,6 +686,7 @@ impl SignedHeartbeat {
             privacy,
             privacy_players,
             join_id_epoch,
+            locale,
             signature_hex,
         })
     }
@@ -693,6 +822,15 @@ pub fn parse_verified_endpoints_json(text: &str) -> Vec<String> {
 
 /// Parses a JSON array of [`ServerListing`]s returned by `GET /v1/servers`.
 pub fn parse_server_listings_json(text: &str) -> Result<Vec<ServerListing>, String> {
+    parse_server_listings_with_links(text, |_| None)
+}
+
+/// Clients that support private listings can supply a validator for public join URLs.
+/// Other clients keep the empty endpoint and never pass a URL to a socket.
+pub fn parse_server_listings_with_links(
+    text: &str,
+    accept_link: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<ServerListing>, String> {
     let mut p = JsonReader::new(text);
     p.skip_ws();
     p.expect('[')?;
@@ -708,6 +846,8 @@ pub fn parse_server_listings_json(text: &str) -> Result<Vec<ServerListing>, Stri
         let mut server_id = String::new();
         let mut name = String::new();
         let mut endpoint = String::new();
+        let mut join_url = None;
+        let mut private = false;
         let mut profile = ServerProfile::High;
         let mut players = 0u16;
         let mut max_players = 0u16;
@@ -732,6 +872,8 @@ pub fn parse_server_listings_json(text: &str) -> Result<Vec<ServerListing>, Stri
                     "server_id" => server_id = p.read_string()?,
                     "name" => name = p.read_string()?,
                     "endpoint" => endpoint = p.read_string()?,
+                    "join_url" => join_url = p.read_optional_string()?,
+                    "privacy" => private = p.read_bool()?,
                     "profile" => {
                         let s = p.read_string()?;
                         profile = s.parse::<ServerProfile>().map_err(|e| e.to_owned())?;
@@ -771,6 +913,9 @@ pub fn parse_server_listings_json(text: &str) -> Result<Vec<ServerListing>, Stri
         }
         if out.len() >= 4096 {
             return Err("too many server listings".to_owned());
+        }
+        if private {
+            endpoint = join_url.as_deref().and_then(&accept_link).unwrap_or_default();
         }
         let meta = ServerMetadata {
             icon_url,
@@ -1143,6 +1288,7 @@ fn heartbeat_digest(
     whitelisted: bool,
     metadata: &ServerMetadata,
     privacy: ServerPrivacy,
+    locale: &ServerLocale,
     timestamp_unix: u64,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
@@ -1193,6 +1339,12 @@ fn heartbeat_digest(
             u8::from(privacy.hide_player_names),
         ]);
         h.update(&privacy.join_id_epoch.to_le_bytes());
+    }
+    // And for the locale: a server that sets none keeps its old digest.
+    if !locale.is_default() {
+        h.update(b"LMP2-masterlist-locale-v1");
+        h.update(&(locale.tag.len() as u16).to_le_bytes());
+        h.update(locale.tag.as_bytes());
     }
     *h.finalize().as_bytes()
 }

@@ -25,7 +25,7 @@ pub use americasm_resources::NuiLayer;
 use thiserror::Error;
 
 pub use host::{
-    HOST_SHELL_CSS, HOST_SHELL_HTML, HOST_SHELL_JS, MAX_ACTIVE_NUI_FRAMES, VirtualAssetResponse,
+    HOST_SHELL_CSS, HOST_SHELL_HTML, HOST_SHELL_JS, MAX_ACTIVE_NUI_FRAMES, NUI_FRAME_LIMIT_RANGE, VirtualAssetResponse,
     VirtualHostMapper,
 };
 pub use platform::{
@@ -47,7 +47,7 @@ pub use security::{
     validate_callback_name, validate_nui_json_payload, validate_nui_origin, validate_nui_url,
 };
 pub use webview2::{
-    AssetResolver, EdgeWebViewRuntime, MAX_RAW_INPUT_DEVICES, NuiCallbackRequest, NuiHostCmd,
+    AssetResolver, BUG_INIT_SCRIPT, BUG_JS_CALLBACK, EdgeWebViewRuntime, MAX_RAW_INPUT_DEVICES, NuiCallbackRequest, NuiHostCmd,
     DuiStatus, css_matrix3d, drain_dui_status,
     RawInputApi, RawInputDeviceRecord, RawInputQueryResult, RawInputSnapshot, WebView2Bridge,
     WebView2Config, discover_edge_webview_runtime, is_verified_absolute_dll_path,
@@ -181,7 +181,16 @@ pub struct MountedDui {
 /// Hard maximum number of concurrently active DUIs tracked by [`NuiManager`].
 pub const MAX_ACTIVE_DUIS: usize = 32;
 
-/// Manages the WebView2 NUI overlay lifecycle, multi-frame stacking (`MAX_ACTIVE_NUI_FRAMES = 16`),
+/// A resource's standing `SetNuiFocus` grant, kept so focus can return to it later.
+#[derive(Clone, Debug)]
+struct FocusClaim {
+    resource: String,
+    has_focus: bool,
+    has_cursor: bool,
+    keep_input: bool,
+}
+
+/// Manages the WebView2 NUI overlay lifecycle, multi-frame stacking (`MAX_ACTIVE_NUI_FRAMES = 64` unless the server sets `nui_max_frames`),
 /// exclusive Focus Lease ownership, outbound `SendNUIMessage` queue, `RegisterNUICallback`
 /// dispatch, and RP-locked character/shop UI guards.
 pub struct NuiManager {
@@ -190,9 +199,14 @@ pub struct NuiManager {
     last_attach_detail: String,
     focus: NuiFocusState,
     focus_owner: Option<String>,
+    /// Resources still holding a focus grant, oldest first; the last one is `focus_owner`.
+    /// When the owner releases, focus returns to the next one instead of being cleared.
+    focus_claims: Vec<FocusClaim>,
     rp_policy: RpUiPolicyState,
     active_url: Option<String>,
     mounted_frames: BTreeMap<String, MountedNuiFrame>,
+    /// How many resource frames may be mounted at once (`nui_max_frames`).
+    max_frames: usize,
     /// Mounted resource frames hidden under active F07 Streamer Privacy Mode.
     hidden_frames: BTreeSet<String>,
     /// Active DUI iframes tracked across headless/pre-attach and WebView2 re-attach lifecycles.
@@ -275,9 +289,11 @@ impl NuiManager {
             last_attach_detail: "headless".to_owned(),
             focus: NuiFocusState::default(),
             focus_owner: None,
+            focus_claims: Vec::new(),
             rp_policy: RpUiPolicyState::default(),
             active_url: None,
             mounted_frames: BTreeMap::new(),
+            max_frames: MAX_ACTIVE_NUI_FRAMES,
             hidden_frames: BTreeSet::new(),
             mounted_duis: BTreeMap::new(),
             hidden_duis: BTreeSet::new(),
@@ -413,8 +429,21 @@ impl NuiManager {
         &self.rp_policy
     }
 
+    /// Sets how many resource frames may be mounted at once (the server's `nui_max_frames`),
+    /// clamped to [`NUI_FRAME_LIMIT_RANGE`]. Frames already mounted stay. Returns the limit.
+    pub fn set_max_frames(&mut self, max: usize) -> usize {
+        self.max_frames = max.clamp(*NUI_FRAME_LIMIT_RANGE.start(), *NUI_FRAME_LIMIT_RANGE.end());
+        self.max_frames
+    }
+
+    /// How many resource frames may be mounted at once.
+    pub fn max_frames(&self) -> usize {
+        self.max_frames
+    }
+
     /// Mounts or updates a resource `<iframe>` inside `__host__.html` on a deterministic z-layer
-    /// (`hud: 100`, `chat: 200`, `modal: 300`, `loading: 900`), enforcing [`MAX_ACTIVE_NUI_FRAMES`].
+    /// (`hud: 100`, `chat: 200`, `modal: 300`, `loading: 900`), enforcing the frame limit
+    /// ([`MAX_ACTIVE_NUI_FRAMES`] unless the server set `nui_max_frames`).
     pub fn mount_frame(
         &mut self,
         resource: &str,
@@ -429,10 +458,10 @@ impl NuiManager {
             });
         }
         if !self.mounted_frames.contains_key(resource)
-            && self.mounted_frames.len() >= MAX_ACTIVE_NUI_FRAMES
+            && self.mounted_frames.len() >= self.max_frames
         {
             return Err(NuiError::FrameLimitExceeded {
-                max: MAX_ACTIVE_NUI_FRAMES,
+                max: self.max_frames,
             });
         }
         let prev_rev = self
@@ -498,12 +527,7 @@ impl NuiManager {
         if !changed {
             return false;
         }
-        if hidden && self.focus_owner.as_deref() == Some(resource) {
-            self.focus.has_focus = false;
-            self.focus.has_cursor = false;
-            self.focus.keep_input = false;
-            self.focus.visible = !self.mounted_frames.is_empty();
-            self.focus_owner = None;
+        if hidden && self.drop_focus_claim(resource) {
             self.sync_focus_to_backend();
         }
         if let Some(bridge) = &self.bridge {
@@ -611,16 +635,37 @@ impl NuiManager {
             }
         }
         self.inbound_queue = kept;
-        if self.focus_owner.as_deref() == Some(resource) {
+        if self.drop_focus_claim(resource) {
+            self.sync_focus_to_backend();
+            return true;
+        }
+        false
+    }
+
+    /// Removes `resource`'s focus grant. When it was the focus owner, focus goes back to the most
+    /// recent other resource that still holds a grant (its frame visible), or is cleared when
+    /// none does. Returns `true` when `resource` was the owner (the focus state changed).
+    fn drop_focus_claim(&mut self, resource: &str) -> bool {
+        self.focus_claims.retain(|c| c.resource != resource);
+        if self.focus_owner.as_deref() != Some(resource) {
+            return false;
+        }
+        let hidden = &self.hidden_frames;
+        self.focus_claims.retain(|c| !hidden.contains(&c.resource));
+        if let Some(next) = self.focus_claims.last() {
+            self.focus_owner = Some(next.resource.clone());
+            self.focus.has_focus = next.has_focus;
+            self.focus.has_cursor = next.has_cursor;
+            self.focus.keep_input = next.keep_input;
+            self.focus.visible = true;
+        } else {
             self.focus.has_focus = false;
             self.focus.has_cursor = false;
             self.focus.keep_input = false;
             self.focus.visible = !self.mounted_frames.is_empty();
             self.focus_owner = None;
-            self.sync_focus_to_backend();
-            return true;
         }
-        false
+        true
     }
 
     /// Updates server-authoritative RP policy (character lock & active verified shop zone).
@@ -663,6 +708,7 @@ impl NuiManager {
             self.focus.visible = true;
         } else if !has_cursor {
             self.focus_owner = None;
+            self.focus_claims.clear();
             self.focus.keep_input = false;
         }
         self.sync_focus_to_backend();
@@ -689,16 +735,33 @@ impl NuiManager {
             return;
         }
         if has_focus || has_cursor {
+            // A re-grant keeps the resource's last keep-input choice; a new owner starts with the
+            // current one, as before (it usually calls SetNuiFocusKeepInput right after).
+            let keep_input = self
+                .focus_claims
+                .iter()
+                .find(|c| c.resource == resource)
+                .map_or(self.focus.keep_input, |c| c.keep_input);
+            self.focus_claims.retain(|c| c.resource != resource);
+            self.focus_claims.push(FocusClaim {
+                resource: resource.to_owned(),
+                has_focus,
+                has_cursor,
+                keep_input,
+            });
             self.focus_owner = Some(resource.to_owned());
             self.focus.has_focus = has_focus;
             self.focus.has_cursor = has_cursor;
             self.focus.visible = true;
-        } else if self.focus_owner.is_none() || self.focus_owner.as_deref() == Some(resource) {
+        } else if self.focus_owner.is_none() {
+            self.focus_claims.clear();
             self.focus.has_focus = false;
             self.focus.has_cursor = false;
             self.focus.keep_input = false;
             self.focus.visible = !self.mounted_frames.is_empty();
-            self.focus_owner = None;
+        } else if !self.drop_focus_claim(resource) {
+            // Another resource owns focus: only forget this resource's waiting grant.
+            return;
         }
         self.sync_focus_to_backend();
     }
@@ -707,6 +770,12 @@ impl NuiManager {
     /// controls while a non-blocking NUI panel holds focus.
     pub fn set_nui_focus_keep_input(&mut self, keep_input: bool) {
         self.focus.keep_input = keep_input;
+        if let Some(owner) = self.focus_owner.as_deref()
+            && let Some(claim) = self.focus_claims.last_mut()
+            && claim.resource == owner
+        {
+            claim.keep_input = keep_input;
+        }
         self.sync_focus_to_backend();
     }
 
@@ -720,6 +789,7 @@ impl NuiManager {
         self.focus.active_view = ActiveNuiView::None;
         self.focus.visible = !self.mounted_frames.is_empty();
         self.focus_owner = None;
+        self.focus_claims.clear();
         self.sync_focus_to_backend();
     }
 
@@ -804,6 +874,7 @@ impl NuiManager {
     pub fn close_view(&mut self) {
         self.focus = NuiFocusState::default();
         self.focus_owner = None;
+        self.focus_claims.clear();
         self.sync_focus_to_backend();
     }
 

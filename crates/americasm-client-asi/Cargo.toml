@@ -23,12 +23,14 @@ americasm-vfs.workspace = true
 americasm-voice.workspace = true
 americasm-proto.workspace = true
 blake3.workspace = true
+png.workspace = true
 swash = "0.2"
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",

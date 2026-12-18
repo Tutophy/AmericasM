@@ -1253,6 +1253,7 @@ pub fn convert_fxmanifest(
     manifest.imports.shared = imports_shared;
     manifest.imports.server = imports_server;
     manifest.imports.client = imports_client;
+    manifest.resource.provides = fx.values_of(&["provide", "provides"]);
     manifest.resource.dependencies = deps
         .into_iter()
         .map(|d| DependencySpec::parse(&d))
@@ -1469,7 +1470,7 @@ pub fn convert_fxmanifest(
         match d.name.as_str() {
             n if KNOWN.contains(&n) => {}
             "provide" | "provides" => notes.push(format!(
-                "line {}: 'provide' is not supported; point dependents at this resource's own name",
+                "line {}: 'provide' supplies a dependency alias",
                 d.line
             )),
             "this_is_a_map" | "replace_level_meta" | "before_level_meta" | "after_level_meta" => notes.push(format!(
@@ -1575,6 +1576,9 @@ pub fn render_resource_toml(
     }
     let deps: Vec<String> = r.dependencies.iter().map(|d| d.to_string()).collect();
     out.push_str(&format!("dependencies = {}\n", toml_array(&deps)));
+    if !r.provides.is_empty() {
+        out.push_str(&format!("provides = {}\n", toml_array(&r.provides)));
+    }
 
     let c = &manifest.capabilities;
     out.push_str("\n[capabilities]\n");

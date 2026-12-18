@@ -56,7 +56,10 @@ pub use db::{
 };
 pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
 pub use host::{
-    AppearancePatch, CapabilityPolicy, ClientWorldOp, CoalescedBagQueue, DiscordPresenceOp,
+    AppearancePatch, AudioPlace, AudioStreamOp, AudioStreamSource, CapabilityPolicy,
+    ClientWorldOp, CoalescedBagQueue, DEFAULT_AUDIO_RANGE, DiscordPresenceOp, GameRadioState,
+    CUSTOM_RADIO_STATION_HASH, MAX_AUDIO_RANGE, MAX_AUDIO_SOURCE_BYTES, MAX_STATION_NAME_BYTES,
+    valid_audio_file, valid_audio_url,
     DEFAULT_DEFERRAL_TIMEOUT_MS, DeferralAction, DeferralKind, EntityOrphanMode, InMemoryHostApi,
     LoadingScreenOp, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_LOADING_SCREEN_OPS, MAX_HUD_TEXT_BYTES, MAX_MARKERS_PER_RESOURCE,
     MAX_NUI_CALLBACKS_PER_TICK, MAX_NUI_JSON_BYTES, MAX_WORLD_TEXTS_PER_RESOURCE,
@@ -64,7 +67,7 @@ pub use host::{
     RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
     ScriptVehicle, MAX_SCRIPT_VEHICLES, script_vehicles,
     ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
-    SpawnWorldPropOpts, DuiOp, MAX_SOUND_FADE_IN_SECS, PlaySoundOpts, valid_sound_path,
+    SpawnWorldPropOpts, DuiOp, MAX_SOUND_FADE_IN_SECS, PlaySoundOpts, valid_picture_path, valid_sound_path,
     WorldEnvPatch, WorldEnvView, normalize_control_name,
 };
 pub use kvp::{
@@ -525,6 +528,14 @@ pub trait ScriptHostApi: Send + Sync {
         Ok(false)
     }
 
+    fn play_task_anim(
+        &self,
+        _resource: &str,
+        _anim: americasm_proto::facet::PedAnim,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
     /// Stops any active synced emote on the local player.
     fn stop_emote(&self, _resource: &str) -> Result<bool, ScriptError> {
         Ok(false)
@@ -535,12 +546,22 @@ pub trait ScriptHostApi: Send + Sync {
         Ok(false)
     }
 
+    /// Sets the armor of the local player's worn armor pieces, `0..=100` of their full value.
+    fn set_armour(&self, _resource: &str, _value: f32) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
     /// Changes the local player's Discord Rich Presence (client scripts only).
     fn set_discord_presence(
         &self,
         _resource: &str,
         _op: host::DiscordPresenceOp,
     ) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Starts, changes or stops one of the resource's audio streams (client scripts only).
+    fn audio_stream(&self, _resource: &str, _op: host::AudioStreamOp) -> Result<(), ScriptError> {
         Ok(())
     }
 
@@ -1336,6 +1357,11 @@ pub trait ScriptHostApi: Send + Sync {
         _op: LoadingScreenOp,
     ) -> Result<(), ScriptError> {
         Ok(())
+    }
+
+    /// Active and waiting NUI leases at script entry, before queued focus changes.
+    fn nui_focus_holders(&self) -> Vec<Arc<str>> {
+        Vec::new()
     }
 
     /// Updates WebView2 NUI keyboard/mouse focus lease for `resource`

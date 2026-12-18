@@ -9,6 +9,12 @@
   const $ = (id) => document.getElementById(id);
   const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 
+  function asList(value) {
+    if (Array.isArray(value)) return value;
+    if (value && typeof value === "object") return Object.values(value);
+    return [];
+  }
+
   function post(callback, payload) {
     const envelope = { callback: callback, reqId: reqId++, payload: payload || {} };
     if (window.parent && window.parent !== window) {
@@ -43,7 +49,8 @@
     $("title").textContent = d.dealer;
     $("cash").textContent = money.format(d.cash);
     $("bank").textContent = money.format(d.bank);
-    const classes = ["All"].concat(Array.from(new Set(d.vehicles.map((v) => v.class))));
+    const vehicles = asList(d.vehicles);
+    const classes = ["All"].concat(Array.from(new Set(vehicles.map((v) => v.class))));
     $("filters").replaceChildren(...classes.map((c) => {
       const chip = el("button", "chip" + (c === state.filter ? " on" : ""), c);
       chip.type = "button";
@@ -51,7 +58,7 @@
       return chip;
     }));
     const funds = state.account === "cash" ? d.cash : d.bank;
-    $("grid").replaceChildren(...d.vehicles.filter((v) => state.filter === "All" || v.class === state.filter).map((v) => {
+    $("grid").replaceChildren(...vehicles.filter((v) => state.filter === "All" || v.class === state.filter).map((v) => {
       const card = el("article", "car");
       card.appendChild(el("div", "car-class", v.class));
       card.appendChild(el("div", "car-name", v.label));

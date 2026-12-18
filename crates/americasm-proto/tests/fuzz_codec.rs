@@ -203,6 +203,7 @@ fn build_seed_corpus() -> Vec<Vec<u8>> {
         glasses: 0,
         undershirt: 0,
         outfit: 0,
+        settings: Vec::new(),
     };
 
     let packets = vec![

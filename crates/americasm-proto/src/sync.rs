@@ -374,6 +374,82 @@ pub struct CharacterAppearance {
     /// engine outfit hash it wears under any chosen pieces, 0 = its default outfit. Every client
     /// builds the same look from it. Sent after the older fields, so it is optional.
     pub outfit: u32,
+    /// Creator settings added in 4.0 (body controls, skin tone and other picks), sorted by key.
+    /// The client sends them only in [`CharacterCreateRequest`] to a server that negotiated
+    /// [`crate::Lmp3Capabilities::V4_APPEARANCE_EXT`]; everyone else gets them through the
+    /// `character:appearance` state bag (`"set"`). See [`AppearanceSetting`].
+    pub settings: Vec<AppearanceSetting>,
+}
+
+/// One Creator setting. Keys in [`AppearanceSetting::BODY_KEYS`] are body controls in
+/// thousandths ([`AppearanceSetting::BODY_MIN`]..=[`AppearanceSetting::BODY_MAX`], so 1000 = 1.0);
+/// keys in [`AppearanceSetting::PICK_KEYS`] hold a whole-number choice such as a skin tone
+/// (0..=65535). The Creator decides what each key means; the server only checks these ranges.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AppearanceSetting {
+    pub key: u16,
+    pub value: i32,
+}
+
+impl AppearanceSetting {
+    pub const BODY_KEYS: core::ops::Range<u16> = 0..256;
+    pub const PICK_KEYS: core::ops::Range<u16> = 256..512;
+    pub const BODY_MIN: i32 = -500;
+    pub const BODY_MAX: i32 = 1500;
+    pub const PICK_MAX: i32 = 65_535;
+    /// Most settings one character may carry.
+    pub const MAX: usize = 48;
+
+    fn in_range(self) -> bool {
+        if Self::BODY_KEYS.contains(&self.key) {
+            (Self::BODY_MIN..=Self::BODY_MAX).contains(&self.value)
+        } else if Self::PICK_KEYS.contains(&self.key) {
+            (0..=Self::PICK_MAX).contains(&self.value)
+        } else {
+            false
+        }
+    }
+
+    /// A list is valid when it holds at most [`Self::MAX`] known keys, each once, in key order,
+    /// with every value in its key's range.
+    pub fn list_is_valid(list: &[Self]) -> bool {
+        list.len() <= Self::MAX
+            && list.iter().all(|s| s.in_range())
+            && list.windows(2).all(|w| w[0].key < w[1].key)
+    }
+
+    /// `"key:value,key:value"`, the form kept in the database, `characters.json` and the
+    /// state bag. Empty for no settings.
+    pub fn list_to_text(list: &[Self]) -> String {
+        let mut out = String::new();
+        for s in list {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(&format!("{}:{}", s.key, s.value));
+        }
+        out
+    }
+
+    /// Reads [`Self::list_to_text`]. `None` when the text is malformed or the list is not valid.
+    pub fn list_from_text(text: &str) -> Option<Vec<Self>> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut list = Vec::new();
+        for pair in text.split(',') {
+            let (k, v) = pair.split_once(':')?;
+            list.push(Self {
+                key: k.trim().parse().ok()?,
+                value: v.trim().parse().ok()?,
+            });
+            if list.len() > Self::MAX {
+                return None;
+            }
+        }
+        Self::list_is_valid(&list).then_some(list)
+    }
 }
 
 /// Format a character for public chat, including partial names in older saves.
@@ -396,6 +472,19 @@ pub fn character_display_name(first: &str, last: &str) -> Option<String> {
 impl CharacterAppearance {
     /// Compact JSON representation replicated via State Bags (`character:appearance`).
     pub fn to_state_bag_json(&self) -> String {
+        let mut json = self.to_state_bag_json_base();
+        // 4.0 Creator settings, only when there are some, so older looks keep their old text.
+        if !self.settings.is_empty() {
+            json.pop();
+            json.push_str(&format!(
+                r#","set":"{}"}}"#,
+                AppearanceSetting::list_to_text(&self.settings)
+            ));
+        }
+        json
+    }
+
+    fn to_state_bag_json_base(&self) -> String {
         format!(
             r#"{{"first":"{}","last":"{}","model":"0x{:016x}","hair":[{},{}],"beard":{},"top":[{},{}],"pants":[{},{}],"shoes":[{},{}],"acc":[{},{}],"hat":{},"glasses":{},"under":{},"outfit":{}}}"#,
             escape_json_inline(&self.first_name),

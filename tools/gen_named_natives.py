@@ -24,6 +24,9 @@ DROP_CONFIDENCE = {"unnamed", "guide-order-conflict", "verified-deny"}
 KNOWN_NAMES = {
     "0x6E20D1C36CF323AE": "SMASH_VEHICLE_WINDOW",
     "0x224E1DBA852E7778": "SET_GAMEPLAY_CAM_WORLD_HEADING",
+    # Vehicle look bag: fitted part, colour, wheel, neon and livery recipe items.
+    "0xF8D9720AB9633C40": "ADD_VEHICLE_CUSTOM_ITEM",
+    "0xBAF45734DD937C4E": "REMOVE_VEHICLE_CUSTOM_ITEM",
     # Fuel: VISE (MIT) docs/re-deep/vehicle-physics-controls-1.0.2.1.md, static RE of this build,
     # and Kerosene (MIT) research/vehicles/NOTES.md, refuel and infinite fuel checked in game.
     "0x27AF2B2CB362AC7B": "_SET_PETROL_LEVEL_FRACTION",

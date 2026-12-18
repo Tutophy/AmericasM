@@ -80,6 +80,24 @@ pub fn invoke(
     want_string: bool,
     return_count: u32,
 ) -> Result<NativeResult, String> {
+    if crate::script_cameras::manages(hash) {
+        return crate::script_cameras::invoke(hash, args);
+    }
+    invoke_checked(hash, args, want_string, return_count)
+}
+
+// Camera probes and cleanup use the same arena, argument checks and borrowed
+// script owner as ordinary calls. They must not re-enter the camera registry.
+pub(crate) fn invoke_camera(hash: u64, args: &[NativeArg]) -> Result<NativeResult, String> {
+    invoke_checked(hash, args, false, 1)
+}
+
+fn invoke_checked(
+    hash: u64,
+    args: &[NativeArg],
+    want_string: bool,
+    return_count: u32,
+) -> Result<NativeResult, String> {
     if !IN_SCRIPT_TICK.with(Cell::get) {
         return Err("game natives run only during the script tick".to_owned());
     }
@@ -101,6 +119,23 @@ pub fn invoke(
         crate::diag_log::log("native_call_refused", &e);
         return Err(e);
     }
+    // The gearbox natives crash the game on a car with no active gearbox (see `vehicle_gearbox`).
+    // SAFETY: inside the active script tick on this thread (checked above).
+    match unsafe { crate::vehicle_gearbox::check_gear_native(hash, &packed) } {
+        crate::vehicle_gearbox::GearNativeVerdict::Call => {}
+        crate::vehicle_gearbox::GearNativeVerdict::NoGearbox => {
+            let outs = kinds.iter().filter(|k| **k == native_guard::SlotKind::Out).count();
+            return Ok(NativeResult {
+                ret: [0; 4],
+                outs: vec![[0, 0]; outs],
+                string: None,
+            });
+        }
+        crate::vehicle_gearbox::GearNativeVerdict::Refuse(e) => {
+            crate::diag_log::log("native_call_refused", &e);
+            return Err(e);
+        }
+    }
     let result = ARENA.with(|cell| {
         let mut cell = cell.borrow_mut();
         if cell.is_none() {
@@ -109,11 +144,18 @@ pub fn invoke(
         let arena = cell
             .as_mut()
             .ok_or_else(|| "native argument buffers are unavailable".to_owned())?;
-        call_with_arena(handler, args, &packed, &ptr_slots, want_string, return_count, arena)
+        // A native that files what it makes under the running game script gets one to own it.
+        crate::script_thread_host::with_owner(hash, || {
+            call_with_arena(handler, args, &packed, &ptr_slots, want_string, return_count, arena)
+        })?
     });
+    // A script's prompts are shown, worded and removed with its resource.
+    crate::native_prompts::after_call(hash, args, &result);
     if result.is_ok() {
         // A script turning a car's lights on or off: the driver's light state follows it.
         crate::vehicle_lights::note_script_call(hash, &packed);
+        // A script tuning a car: the driver shares its new look.
+        crate::vehicle_look::note_script_call(hash, &packed);
     }
     result
 }

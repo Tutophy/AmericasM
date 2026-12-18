@@ -495,6 +495,14 @@ interface AmericasmExports_americasm_spawnmanager {
   requestRespawn(playerId: number, requestedSpawnId?: string): Record<string, any> | null;
 }
 
+/** Driver-only tuning shop with a model-specific parts catalogue and saved builds. (v1.0.0) */
+interface AmericasmExports_americasm_tuning {
+  /** Validates choices and returns removals and additions for a packed hex item list. */
+  PlanTune(model: string, fitted: string, choices: Record<string, any>, previous?: string): Record<string, any>;
+  /** Registers a tested model-specific item using hexadecimal model and item hashes. */
+  RegisterTuningPart(model: string, category: string, hash: string, label: string): boolean;
+}
+
 /** Server-authoritative vehicle spawning, seat locking, headlights/engine state, and owner cleanup (/veh, /dv, /vlock, /seat) (v2.0.0) */
 interface AmericasmExports_americasm_vehicles {
   /** Requests a nearby seat for up to five seconds. ok means accepted. status is pending, occupied (server confirmed), or denied. Enter normally in game. */
@@ -785,6 +793,14 @@ interface AmericasmExports_asx_police {
   RecentCalls(): Record<string, any>;
 }
 
+/** The server's own 24/7 station on the radio wheel, with its name and picture. With car radio sync on, everyone in and around the car hears it. (v0.2.0) */
+interface AmericasmExports_asx_radiostation {
+  /** The station: { name, url }. */
+  GetStation(): Record<string, any>;
+  /** Whether a car's radio plays the station. */
+  IsVehiclePlayingStation(netId: number): boolean;
+}
+
 /** ASX stores: markets, hardware and licensed gun stores. Prices and distance are checked on the server; money and items change in one transaction. (v0.1.0) */
 interface AmericasmExports_asx_shops {
   /** Shop locations and their catalogs. */
@@ -846,6 +862,7 @@ interface AmericasmExportsTable {
   "americasm-resmon": AmericasmExports_americasm_resmon;
   "americasm-shops": AmericasmExports_americasm_shops;
   "americasm-spawnmanager": AmericasmExports_americasm_spawnmanager;
+  "americasm-tuning": AmericasmExports_americasm_tuning;
   "americasm-vehicles": AmericasmExports_americasm_vehicles;
   "americasm-voice-ui": AmericasmExports_americasm_voice_ui;
   "americasm-weaponwheel": AmericasmExports_americasm_weaponwheel;
@@ -861,6 +878,7 @@ interface AmericasmExportsTable {
   "asx-mechanic": AmericasmExports_asx_mechanic;
   "asx-multichar": AmericasmExports_asx_multichar;
   "asx-police": AmericasmExports_asx_police;
+  "asx-radiostation": AmericasmExports_asx_radiostation;
   "asx-shops": AmericasmExports_asx_shops;
   "asx-society": AmericasmExports_asx_society;
   "asx-vehicles": AmericasmExports_asx_vehicles;
@@ -977,6 +995,11 @@ declare function GetLocalPlayerServerId(): number | null;
 declare function GetGroundZAt(x: number, y: number): number | null;
 
 /**
+ * [client] Returns the player's language as a BCP 47 tag from their Windows settings, such as `pl-PL` or `pt-BR`, or `en-US` (English) when it cannot be read. Use it to pick a translation; it is the player's own setting, not the server's.
+ */
+declare function GetPlayerLanguage(): string;
+
+/**
  * [client] Lists the game's running full-screen effects (story filters, the red death look) as tables with `hash`, `group` (the part of the game that plays it), `strength` (0 to 1) and `stopping`, or nil where the list cannot be read.
  */
 declare function GetScreenEffects(): Record<string, any>[] | null;
@@ -1049,6 +1072,17 @@ declare function GetPlayerHeading(playerId?: number): number | null;
  * @param playerId Optional PlayerId (defaults to the local player on client).
  */
 declare function GetPlayerHealth(playerId?: number): number | null;
+
+/**
+ * [client] Returns the local player's armor from 0 to 100: the armor pieces they wear, as a share of their full value. Returns 0 when they wear no armor. Another player's armor is the `ped:armor` value of their `player:<id>` state bag.
+ */
+declare function GetPlayerArmour(): number;
+
+/**
+ * [client] Fills the armor pieces the local player wears to a value from 0 to 100 (clamped). Returns false when they wear no armor: the game cannot give armor to a player without an armor piece. Other players see the new value within a second.
+ * @param armour Armor from 0 (empty) to 100 (full).
+ */
+declare function SetPlayerArmour(armour: number): boolean;
 
 /**
  * [shared] Returns true if the specified player (or local player when omitted on client) is seated in a vehicle.
@@ -1468,6 +1502,69 @@ declare function SetDiscordRichPresenceAssetSmallText(text: string): boolean;
 declare function SetDiscordRichPresenceAction(index: number, label: string, url: string): boolean;
 
 /**
+ * [client] Plays an internet stream (http or https, MP3 or AAC, such as an internet radio station) or an audio file the resource sends to players (.mp3, .m4a, .aac, .ogg, .wav; list it under files) for this player, decoded while it plays. Local and private network addresses are refused. Returns the stream id, or nil when the source or options are not valid. The resource hears how it goes through the local event audioStreamState(id, state, detail) with state playing, ended or error. Streams end with their resource.
+ * @param source An http:// or https:// address, or a file path inside the resource (music/song.mp3).
+ * @param opts volume (0.0-1.0, default 1), fadeIn (seconds), coords (vector3) or entity (a vehicle or player ped) to place it in the world, range (metres heard, default 30, at most 500).
+ */
+declare function PlayAudioStream(source: string, opts?: Record<string, any>): number | null;
+
+/**
+ * [client] Fades out and ends an audio stream.
+ * @param id The id PlayAudioStream returned.
+ */
+declare function StopAudioStream(id: number): boolean;
+
+/**
+ * [client] Changes an audio stream's volume.
+ * @param id The id PlayAudioStream returned.
+ * @param volume 0.0 to 1.0.
+ */
+declare function SetAudioStreamVolume(id: number, volume: number): boolean;
+
+/**
+ * [client] Places an audio stream at a point: it fades with distance and comes from that side. Takes x, y, z or a vector3.
+ * @param id The id PlayAudioStream returned.
+ * @param x X, or a vector3.
+ * @param y Y (or the range after a vector3).
+ * @param z Z.
+ * @param range Metres it is heard, default 30.
+ */
+declare function SetAudioStreamCoords(id: number, x: number, y: number, z: number, range?: number): boolean;
+
+/**
+ * [client] Makes an audio stream follow a vehicle or a player's ped. In the vehicle it plays at full volume, like the car's radio; outside it fades with distance.
+ * @param id The id PlayAudioStream returned.
+ * @param entity A vehicle handle or a player ped.
+ * @param range Metres it is heard, default 30.
+ */
+declare function AttachAudioStreamToEntity(id: number, entity: number, range?: number): boolean;
+
+/**
+ * [client] Takes an audio stream out of the world: it plays at the same level in both ears.
+ * @param id The id PlayAudioStream returned.
+ */
+declare function DetachAudioStream(id: number): boolean;
+
+/**
+ * [client] Reads the game's own radio for this player: { known, inVehicle, on, station, custom }. station is the playing station's name hash (0 when off); custom is true while it is the server's own station (SetCustomRadioStation). known is false when this game build's radio cannot be read. The station is known for the driver; a passenger reads 0.
+ */
+declare function GetPlayerRadioState(): Record<string, any>;
+
+/**
+ * [client] Puts the server's own 24/7 station on the game's radio wheel: name is shown on the wheel, url is a live MP3 or AAC stream (public http or https address). The stream plays through the game's own car radio (car speakers, doors, distance, the player's radio volume) and every player tunes in to the same live stream. picture is a PNG the resource ships under [stream] assets, shown on the wheel (cropped to a square, scaled to 256 x 256; 4 MB at most). Calling it again changes the name, address, volume or picture. Returns false for a bad name, address or picture path.
+ * @param name Name on the radio wheel (48 bytes at most).
+ * @param url Live stream address: http:// or https:// with a public host.
+ * @param volume 0.0 to 1.0 (default 1.0), on top of the player's radio volume.
+ * @param picture The resource's PNG for the wheel, such as "media/station.png" (listed under [stream] assets).
+ */
+declare function SetCustomRadioStation(name: string, url: string, volume?: number, picture?: string): boolean;
+
+/**
+ * [client] Takes the server's station off the air. It stays on the wheel as "Off air" until a station is set again; it also goes quiet when the resource that set it stops.
+ */
+declare function ClearCustomRadioStation(): boolean;
+
+/**
  * [server] Assigns a player to an instanced routing bucket (dimension ID; default 0). Players only sync snapshots, vehicles, proximity voice, and entity ownership with peers in the same bucket.
  * @param playerId Target PlayerId.
  * @param bucket Routing bucket / dimension ID (0 = default shared world).
@@ -1820,6 +1917,96 @@ declare function DeleteServerVehicle(netId: number): boolean;
  * @param level Dirt level, clamped to [0.0, 15.0].
  */
 declare function SetVehicleDirt(netId: number, level: number): boolean;
+
+/**
+ * [shared] The car a player sits in and the seat: (netId, seat), or (0, -1) when the player is on foot. Seat 0 is the driver.
+ * @param playerId The player; the local player when left out.
+ */
+declare function GetPlayerVehicle(playerId?: number): [number, number];
+
+/**
+ * [shared] The network ids of every car the script side knows about: on a client the cars in its snapshot, on the server every world car.
+ */
+declare function GetKnownVehicles(): number[];
+
+/**
+ * [shared] A car's tracked state by network id, or nil for an unknown car. Fields: model, x, y, z, heading, speed, occupants (seat to player id). From the flags the driver's client sends: lights (0 off or game-controlled normal, 1 low beam, 2 high beam: the game's real light state cannot be read, so the H key and script light calls are what is tracked), indicators ({left, right}, set by script calls and the three indicator keys) and engine_on (true unless a script called SetVehicleEngineOn(false)). A car known only from a player's report has no lights, indicators or engine_on (nil). gear (0 is reverse, 1 first, same as GetVehicleGear) is set on a client only, and only while the game has the car's gearbox awake. No rpm, no exact light state and no true neutral yet.
+ * @param netId The car's network id.
+ */
+declare function GetVehicleState(netId: number): Record<string, any> | null;
+
+/**
+ * [client] Sets the local player's seatbelt flag, shared with everyone through the player state bag (player:custom:seatbelt). Only a flag for dashboards and scripts: the game has no seatbelt physics. false when there is no local player.
+ * @param on Belted or not.
+ */
+declare function SetPlayerSeatbelt(on: boolean): boolean;
+
+/**
+ * [shared] The seatbelt flag set with SetPlayerSeatbelt; false when never set.
+ * @param playerId The player; the local player when left out.
+ */
+declare function GetPlayerSeatbelt(playerId?: number): boolean;
+
+/**
+ * [client] The street at a position. Gives two integers, the street name hash and the crossing street hash (0 for none). This build has no native that turns a hash into text, so match the hashes against a table of your own street names; zone names are not available yet.
+ * @param x World x.
+ * @param y World y.
+ * @param z World z.
+ */
+declare function GetStreetNameAtCoord(x: number, y: number, z: number): [number, number];
+
+/**
+ * [client] A ped's current stamina in the game's own units; divide by GetPedMaxStamina for a 0..1 bar.
+ * @param ped A ped handle, for example PlayerPedId().
+ */
+declare function GetPedStamina(ped: number | Record<string, any>): number;
+
+/**
+ * [client] A ped's maximum stamina in the game's own units.
+ * @param ped A ped handle, for example PlayerPedId().
+ */
+declare function GetPedMaxStamina(ped: number | Record<string, any>): number;
+
+/**
+ * [client] The gear a car is in: 0 is reverse, 1 the first forward gear. nil for anything that is not a car with a gearbox, and for a parked car whose gearbox the game has not woken yet (one nobody has driven); every gearbox function answers nil or false for such a car until it moves.
+ * @param vehicle Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ */
+declare function GetVehicleGear(vehicle: number | Record<string, any>): number | null;
+
+/**
+ * [client] Puts a car in a gear it has (0 is reverse). The game's own gearbox keeps shifting afterwards; set the highest gear too to hold a gear. false for a gear the car does not have. Works on the client's own copy of the car: other players do not see the change.
+ * @param vehicle Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ * @param gear Gear number: 0 is reverse, 1 the first forward gear.
+ */
+declare function SetVehicleGear(vehicle: number | Record<string, any>, gear: number): boolean;
+
+/**
+ * [client] The highest gear a car shifts up to, or nil.
+ * @param vehicle Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ */
+declare function GetVehicleHighGear(vehicle: number | Record<string, any>): number | null;
+
+/**
+ * [client] Sets the highest gear a car shifts up to, with the game's own setter: a forward gear the car has, not below its lowest. A car in a higher gear shifts down to it. false otherwise. Works on the client's own copy of the car: other players do not see the change.
+ * @param vehicle Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ * @param gear Gear number: 0 is reverse, 1 the first forward gear.
+ */
+declare function SetVehicleHighGear(vehicle: number | Record<string, any>, gear: number): boolean;
+
+/**
+ * [client] A gear's ratio (gear 0 is reverse), or nil for a gear the car does not have.
+ * @param vehicle Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ * @param gear Gear number: 0 is reverse, 1 the first forward gear.
+ */
+declare function GetVehicleGearRatio(vehicle: number | Record<string, any>, gear: number): number | null;
+
+/**
+ * [client] Sets a gear's ratio: finite, not 0, at most 100 either way, and with the sign the gear has now. false otherwise. Works on the client's own copy of the car: other players do not see the change.
+ * @param vehicle Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ * @param gear Gear number: 0 is reverse, 1 the first forward gear.
+ * @param ratio The new ratio.
+ */
+declare function SetVehicleGearRatio(vehicle: number | Record<string, any>, gear: number, ratio: number): boolean;
 
 /**
  * [server] Sets a world door's authoritative lock state and open ratio (0..=1) and broadcasts it to all clients.
@@ -2445,6 +2632,13 @@ declare function InvokeNativeVector(hash: number | string): [Record<string, any>
  * @param hash Native hash.
  */
 declare function InvokeNativeString(hash: number | string): [string | null, any];
+
+/**
+ * [client] Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.
+ * @param prompt Prompt handle from UiPromptRegisterBegin.
+ * @param text The label shown next to the button.
+ */
+declare function UiPromptSetText(prompt: number, text: string): boolean;
 
 /**
  * [client] An out-argument for InvokeNative*: the native writes an integer there, returned after the result. PointerValueFloat and PointerValueVector work the same way.

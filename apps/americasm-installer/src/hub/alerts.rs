@@ -1270,7 +1270,7 @@ impl AvailabilityAlertTracker {
                     }
                 }
             }
-            Update::Trust(_) => {}
+            Update::Trust(_) | Update::Locales(_) => {}
             Update::Status(batch) => {
                 let stale_limit = self.prefs.stale_heartbeat_secs;
                 for result in batch {

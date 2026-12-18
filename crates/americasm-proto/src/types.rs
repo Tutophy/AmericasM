@@ -130,6 +130,11 @@ pub mod player_flags {
     pub const STAFF_HIDDEN: u32 = 1 << 10;
     /// Bits that keep a player out of everyone else's world.
     pub const HIDDEN: u32 = LOADING | STAFF_HIDDEN;
+    /// Reloading the weapon in hand. Older clients ignore the bit.
+    pub const RELOADING: u32 = 1 << 11;
+    /// Knocked over (a hit, a fall, a car bump) and lying in a ragdoll, while not down or dead.
+    /// Older clients ignore the bit.
+    pub const KNOCKED_DOWN: u32 = 1 << 12;
 }
 
 /// Whether other players leave this player out of their world: still loading in, staff noclip
@@ -798,6 +803,8 @@ pub enum ReliableMsg {
     ResourceManifest(ResourceManifestPacket),
     /// Authoritative anticheat/server snap-back teleport to last accepted position.
     ForceTeleport(ForceTeleport),
+    /// 4.0 sync registry changes (`V4_FACETS`, see [`crate::facet`]).
+    Facets(Vec<crate::facet::FacetDelta>),
 }
 
 /// Unreliable high-frequency state and unblocked keepalive messages.
@@ -856,6 +863,8 @@ pub enum UnreliableMsg {
         server_time_ms: u32,
         npcs: Vec<crate::shared_npc::SharedNpcState>,
     },
+    /// 4.0 latest-wins sync registry changes (`V4_FACETS`); no 4.0 facet uses it yet.
+    Facets(Vec<crate::facet::FacetDelta>),
 }
 
 /// Independent ordered reliable stream lanes (eliminates cross-subsystem head-of-line blocking).
@@ -907,7 +916,9 @@ impl ReliableLane {
     #[inline]
     pub fn for_message(msg: &ReliableMsg) -> Self {
         match msg {
-            ReliableMsg::StateBagDelta(_) | ReliableMsg::StateBagBatch(_) => Self::StateBags,
+            ReliableMsg::StateBagDelta(_)
+            | ReliableMsg::StateBagBatch(_)
+            | ReliableMsg::Facets(_) => Self::StateBags,
             ReliableMsg::ResourceManifest(_) => Self::Resources,
             ReliableMsg::NetEvent { name, .. } => {
                 if name == "cta:resource_hot_reload"

@@ -1,0 +1,21 @@
+[resource]
+api_version = 2
+name = "asx-radiostation"
+version = "0.2.0"
+author = "AmericasM"
+description = "The server's own 24/7 station on the radio wheel, with its name and picture. With car radio sync on, everyone in and around the car hears it."
+dependencies = []
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[stream]
+assets = ["media/station.png"]
+
+[exports]
+server = [
+    { name = "GetStation", params = [], returns = "table", description = "The station: { name, url }." },
+    { name = "IsVehiclePlayingStation", params = ["netId: integer"], returns = "boolean", description = "Whether a car's radio plays the station." },
+]

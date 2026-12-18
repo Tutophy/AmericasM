@@ -455,6 +455,7 @@ pub struct ResourceMeta {
     pub author: String,
     pub description: String,
     pub dependencies: Vec<DependencySpec>,
+    pub provides: Vec<String>,
 }
 
 impl Default for ResourceMeta {
@@ -466,6 +467,7 @@ impl Default for ResourceMeta {
             author: String::new(),
             description: String::new(),
             dependencies: Vec::new(),
+            provides: Vec::new(),
         }
     }
 }
@@ -688,6 +690,9 @@ impl ResourceManifest {
             let _ = Semver::parse(&self.resource.version)?;
         }
 
+        for alias in &self.resource.provides {
+            validate_resource_name(alias)?;
+        }
         let mut seen_deps = std::collections::HashSet::new();
         for dep in &self.resource.dependencies {
             validate_resource_name(&dep.name)?;
@@ -1050,6 +1055,7 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             ("resource", "description") => {
                 manifest.resource.description = parse_toml_string(val)?;
             }
+            ("resource", "provides") => manifest.resource.provides = parse_toml_string_array(val)?,
             ("resource", "dependencies") => {
                 let raw_deps = parse_toml_string_array(val)?;
                 let mut specs = Vec::with_capacity(raw_deps.len());

@@ -125,12 +125,12 @@ impl NotificationCategory {
     /// Design #2 flat RGBA8 accent token (always opaque, zero gradients).
     pub const fn accent_rgba(self) -> [u8; 4] {
         match self {
-            Self::System | Self::Job => [0x4C, 0xA3, 0xE8, 0xFF],    // --accent-blue #4CA3E8
+            Self::System | Self::Job => [0x4C, 0xA3, 0xE8, 0xFF], // --accent-blue #4CA3E8
             Self::Success | Self::Economy => [0x38, 0xB2, 0x61, 0xFF], // --status-ok #38B261
-            Self::Warning => [0xE0, 0xA3, 0x26, 0xFF],               // --status-warn #E0A326
-            Self::Error => [0xD9, 0x44, 0x44, 0xFF],                 // --status-danger #D94444
-            Self::Server => [0x5B, 0x8E, 0x1C, 0xFF],                // --accent-brand #5B8E1C
-            Self::Resource => [0x9A, 0xB0, 0xC4, 0xFF],              // --text-secondary #9AB0C4
+            Self::Warning => [0xE0, 0xA3, 0x26, 0xFF],            // --status-warn #E0A326
+            Self::Error => [0xD9, 0x44, 0x44, 0xFF],              // --status-danger #D94444
+            Self::Server => [0x5B, 0x8E, 0x1C, 0xFF],             // --accent-brand #5B8E1C
+            Self::Resource => [0x9A, 0xB0, 0xC4, 0xFF],           // --text-secondary #9AB0C4
         }
     }
 
@@ -237,9 +237,7 @@ impl ResourceNotificationMode {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "enabled" | "all" | "on" | "allow" => Some(Self::Enabled),
-            "silent" | "silent_inbox_only" | "inbox_only" | "quiet" => {
-                Some(Self::SilentInboxOnly)
-            }
+            "silent" | "silent_inbox_only" | "inbox_only" | "quiet" => Some(Self::SilentInboxOnly),
             "important_only" | "important" | "priority" => Some(Self::ImportantOnly),
             "muted" | "mute" | "off" | "blocked" => Some(Self::Muted),
             _ => None,
@@ -285,9 +283,7 @@ impl NotificationConfig {
     #[must_use]
     pub fn sanitized(self) -> Self {
         let max_visible_toasts = self.max_visible_toasts.clamp(1, MAX_ACTIVE_TOASTS);
-        let important_reserved_slots = self
-            .important_reserved_slots
-            .clamp(1, max_visible_toasts);
+        let important_reserved_slots = self.important_reserved_slots.clamp(1, max_visible_toasts);
         Self {
             default_toast_ms: self
                 .default_toast_ms
@@ -368,8 +364,15 @@ impl NotificationEntry {
 /// Result of submitting a notification to [`NotificationCenter::push`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PushOutcome {
-    Inserted { id: u64, show_toast: bool },
-    Grouped { id: u64, count: u32, show_toast: bool },
+    Inserted {
+        id: u64,
+        show_toast: bool,
+    },
+    Grouped {
+        id: u64,
+        count: u32,
+        show_toast: bool,
+    },
     MutedByResource,
     ExcludedChannel,
     RejectedEmpty,
@@ -551,12 +554,7 @@ impl NotificationCenter {
     }
 
     /// Submits a structured notification request into the inbox and (when allowed) live toast stack.
-    pub fn push(
-        &mut self,
-        req: NotificationRequest,
-        now_ms: u64,
-        utc_secs: u64,
-    ) -> PushOutcome {
+    pub fn push(&mut self, req: NotificationRequest, now_ms: u64, utc_secs: u64) -> PushOutcome {
         if let Some(ref hint) = req.channel_hint
             && is_excluded_channel(hint)
         {
@@ -824,7 +822,10 @@ impl NotificationCenter {
         let (category, priority) = if lower.contains("error") || lower.contains("failed") {
             (NotificationCategory::Error, NotificationPriority::Important)
         } else if lower.contains("warn") || lower.contains("[rp-lock]") {
-            (NotificationCategory::Warning, NotificationPriority::Important)
+            (
+                NotificationCategory::Warning,
+                NotificationPriority::Important,
+            )
         } else if lower.contains('$') || lower.contains("bank") || lower.contains("paid") {
             (NotificationCategory::Economy, NotificationPriority::Normal)
         } else {
@@ -1111,7 +1112,10 @@ impl NotificationCenter {
             return *ctrl;
         }
         let key = sanitize_resource_name(resource);
-        self.resource_controls.get(&key).copied().unwrap_or_default()
+        self.resource_controls
+            .get(&key)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Zero-allocation count of tracked resource controls.
@@ -1120,10 +1124,10 @@ impl NotificationCenter {
     }
 
     /// Zero-allocation sorted iterator over `(resource_name, ResourceNotificationControl)`.
-    pub fn resource_controls_iter(&self) -> impl Iterator<Item = (&str, ResourceNotificationControl)> {
-        self.resource_controls
-            .iter()
-            .map(|(k, v)| (k.as_str(), *v))
+    pub fn resource_controls_iter(
+        &self,
+    ) -> impl Iterator<Item = (&str, ResourceNotificationControl)> {
+        self.resource_controls.iter().map(|(k, v)| (k.as_str(), *v))
     }
 
     /// Returns the `idx`-th sorted `(resource_name, control)` entry without allocating a `Vec`.
@@ -1314,12 +1318,18 @@ impl NotificationCenter {
             .rposition(|e| e.read && !e.priority.is_important())
             .or_else(|| {
                 if unread_important <= IMPORTANT_HISTORY_RESERVE {
-                    self.entries.iter().rposition(|e| !e.priority.is_important())
+                    self.entries
+                        .iter()
+                        .rposition(|e| !e.priority.is_important())
                 } else {
                     self.entries.iter().rposition(|e| e.read)
                 }
             })
-            .or_else(|| self.entries.iter().rposition(|e| !e.priority.is_important()))
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .rposition(|e| !e.priority.is_important())
+            })
             .or_else(|| self.entries.iter().rposition(|e| e.read))
             .unwrap_or(self.entries.len() - 1);
         self.entries.remove(victim);
@@ -1527,9 +1537,9 @@ fn parse_notification_map(
 fn extract_id(payload: &ScriptValue) -> Result<u64, NotificationApiError> {
     match payload {
         ScriptValue::Int(v) if *v > 0 => Ok(*v as u64),
-        ScriptValue::Map(map) => map_u64(map, "id")
-            .filter(|id| *id > 0)
-            .ok_or_else(|| NotificationApiError::InvalidPayload("missing positive 'id'".to_owned())),
+        ScriptValue::Map(map) => map_u64(map, "id").filter(|id| *id > 0).ok_or_else(|| {
+            NotificationApiError::InvalidPayload("missing positive 'id'".to_owned())
+        }),
         _ => Err(NotificationApiError::InvalidPayload(
             "expected positive notification id".to_owned(),
         )),
@@ -1590,4 +1600,55 @@ fn sanitize_text(raw: &str, max_chars: usize) -> String {
         out.pop();
     }
     out
+}
+
+// Creates the client-local warning shown when entering a world with a prerelease build.
+pub fn prerelease_build_notification(version: &str) -> Option<NotificationRequest> {
+    if !americasm_proto::compat::is_prerelease_version(version) {
+        return None;
+    }
+
+    Some(NotificationRequest {
+        resource: "americasm-client".to_owned(),
+        title: "Prerelease build".to_owned(),
+        body: format!(
+            "You are running prerelease build {version}. It may be unstable and is not intended for production."
+        ),
+        category: NotificationCategory::Warning,
+        channel_hint: None,
+        priority: NotificationPriority::Important,
+        scope: NotificationScope::ClientLocal,
+        sensitive: false,
+        group_key: Some("client-prerelease-build".to_owned()),
+        duration_ms: None,
+        missed_while_busy: false,
+    })
+}
+
+#[cfg(test)]
+mod prerelease_notification_tests {
+    use super::*;
+
+    #[test]
+    fn stable_versions_do_not_create_prerelease_notifications() {
+        assert!(prerelease_build_notification("3.6.0").is_none());
+        assert!(prerelease_build_notification("3.6.0+build.12").is_none());
+    }
+
+    #[test]
+    fn prerelease_versions_create_important_client_local_warnings() {
+        let request = prerelease_build_notification("3.6.1-exp.42")
+            .expect("prerelease notification should be created");
+
+        assert_eq!(request.resource, "americasm-client");
+        assert_eq!(request.title, "Prerelease build");
+        assert!(request.body.contains("3.6.1-exp.42"));
+        assert_eq!(request.category, NotificationCategory::Warning);
+        assert_eq!(request.priority, NotificationPriority::Important);
+        assert_eq!(request.scope, NotificationScope::ClientLocal);
+        assert_eq!(
+            request.group_key.as_deref(),
+            Some("client-prerelease-build")
+        );
+    }
 }

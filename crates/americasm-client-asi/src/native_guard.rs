@@ -9,7 +9,8 @@
 //!    hold a `PointerValue*()` buffer and string parameters a Lua string or nil.
 //! 2. An address check. Any other slot that holds the address of live memory is refused: above
 //!    4 GiB any committed page, below it any writable one. Named natives skip the check for typed
-//!    value parameters (floats, vectors) whose bits can never be an address the native uses.
+//!    value parameters (floats, vectors) whose bits can never be an address the native uses, and
+//!    for the 32-bit button name passed to UiPromptSetControlAction.
 //! 3. Guarded buffers. Strings and out-values live in [`GuardedArena`] regions of 8 KiB, each
 //!    followed by an inaccessible page, so a native that writes past one faults instead of
 //!    corrupting memory.
@@ -62,14 +63,15 @@ pub fn slot_kinds(args: &[NativeArg]) -> Vec<SlotKind> {
     kinds
 }
 
-/// Typed parameter masks of a named native: (out-value slots, string slots, untyped slots).
-pub fn named_params(hash: u64) -> Option<(u32, u32, u32)> {
+/// Typed parameter masks of a named native: (out-value slots, string slots, untyped slots,
+/// hash slots).
+pub fn named_params(hash: u64) -> Option<(u32, u32, u32, u32)> {
     NAMED_NATIVE_PARAMS
         .binary_search_by_key(&hash, |row| row.0)
         .ok()
         .map(|i| {
-            let (_, out, s, any) = NAMED_NATIVE_PARAMS[i];
-            (out, s, any)
+            let (_, out, s, any, hashes) = NAMED_NATIVE_PARAMS[i];
+            (out, s, any, hashes)
         })
 }
 
@@ -105,7 +107,7 @@ pub fn check_call(
 ) -> Result<(), String> {
     let bit = |mask: u32, i: usize| i < 32 && mask & (1 << i) != 0;
     let named = named_params(hash);
-    if let Some((out, strs, _)) = named {
+    if let Some((out, strs, _, _)) = named {
         for i in 0..32 {
             let kind = kinds.get(i).copied();
             if bit(out, i) && kind != Some(SlotKind::Out) {
@@ -124,12 +126,19 @@ pub fn check_call(
             }
         }
     }
+    const UI_PROMPT_SET_CONTROL_ACTION: u64 = 0x6B5F_7DA7_4ACA_D48B;
     for (i, (&v, &kind)) in slots.iter().zip(kinds).enumerate() {
         let checked = match (kind, named) {
             (SlotKind::Str | SlotKind::Out, _) => false,
-            (SlotKind::Int, _) => true,
+            // Only this prompt's button name can overlap a writable page. Hash metadata
+            // alone does not establish how another native uses its argument.
+            (SlotKind::Int, Some((_, _, _, hashes))) => {
+                !(hash == UI_PROMPT_SET_CONTROL_ACTION && i == 1 && bit(hashes, i)
+                    && v <= u64::from(u32::MAX))
+            }
+            (SlotKind::Int, None) => true,
             // A named native's float parameters are floats; an untyped one could be anything.
-            (SlotKind::Float, Some((_, _, any))) => bit(any, i),
+            (SlotKind::Float, Some((_, _, any, _))) => bit(any, i),
             (SlotKind::Float, None) => true,
         };
         if checked && is_live_address(v, &probe) {
@@ -336,17 +345,17 @@ mod tests {
         assert!(call(UNKNOWN, &[NativeArg::Vector(v)]).is_err());
     }
 
-    fn named_with(pred: impl Fn(u32, u32, u32) -> bool) -> (u64, u32, u32, u32) {
+    fn named_with(pred: impl Fn(u32, u32, u32) -> bool) -> (u64, u32, u32, u32, u32) {
         *NAMED_NATIVE_PARAMS
             .iter()
-            .find(|r| pred(r.1, r.2, r.3))
+            .find(|r| pred(r.1, r.2, r.3) && r.4 == 0)
             .expect("a named native of that shape")
     }
 
     #[test]
     fn named_out_and_string_parameters_take_only_client_buffers() {
         // GetGroundZAndMaterialFor_3dCoord: vector, then out slots.
-        let (hash, out, _, _) = NAMED_NATIVE_PARAMS
+        let (hash, out, ..) = NAMED_NATIVE_PARAMS
             .iter()
             .copied()
             .find(|r| r.0 == 0x004F_7197_441A_49C1)
@@ -371,7 +380,7 @@ mod tests {
         // Missing out-values are refused too.
         assert!(call(hash, &good[..1]).is_err());
 
-        let (hash, _, strs, _) = named_with(|o, s, _| s == 1 && o == 0);
+        let (hash, _, strs, ..) = named_with(|o, s, _| s == 1 && o == 0);
         call(hash, &[NativeArg::Str("ok".to_owned())]).unwrap();
         call(hash, &[NativeArg::Int(0)]).unwrap();
         assert!(call(hash, &[NativeArg::Int(0x1000)]).unwrap_err().contains("string"));
@@ -385,6 +394,35 @@ mod tests {
         call(hash, &[NativeArg::Float(f32::from_bits(0x0040_0010))]).unwrap();
         // Integers are still checked.
         assert!(call(hash, &[NativeArg::Int(GAME)]).is_err());
+    }
+
+    #[test]
+    fn named_hash_parameters_take_any_32_bit_name() {
+        // UiPromptSetControlAction(prompt, hash): the button name 0x0040_0010 sits on a writable
+        // low page in the probe, and is still only a name.
+        const SET_CONTROL: u64 = 0x6B5F_7DA7_4ACA_D48B;
+        assert_eq!(named_params(SET_CONTROL).map(|p| p.3), Some(0b10));
+        call(SET_CONTROL, &[NativeArg::Int(1), NativeArg::Int(0x0040_0010)]).unwrap();
+        // A value wider than a hash is still checked there, and the prompt slot is checked too.
+        assert!(call(SET_CONTROL, &[NativeArg::Int(1), NativeArg::Int(GAME)]).is_err());
+        assert!(call(SET_CONTROL, &[NativeArg::Int(0x0040_0010), NativeArg::Int(1)]).is_err());
+    }
+
+    #[test]
+    fn other_named_hash_slots_still_check_writable_addresses() {
+        const SET_CONTROL_VALUE_NEXT_FRAME: u64 = 0x045C_4FA1_175D_A798;
+        assert_eq!(
+            named_params(SET_CONTROL_VALUE_NEXT_FRAME).map(|p| p.3),
+            Some(0b10)
+        );
+        let invoke = |value| {
+            call(
+                SET_CONTROL_VALUE_NEXT_FRAME,
+                &[NativeArg::Int(0), NativeArg::Int(value), NativeArg::Float(1.0)],
+            )
+        };
+        invoke(1).unwrap();
+        assert!(invoke(0x0040_0010).is_err());
     }
 
     #[test]

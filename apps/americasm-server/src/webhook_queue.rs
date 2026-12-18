@@ -1697,9 +1697,16 @@ pub fn derive_sibling_sqlite_path(db_path: &Path, extension: &str) -> Option<std
 /// Slack `/services/...`, sensitive query parameters, and any URL userinfo).
 pub fn redact_webhook_url(raw_url: &str) -> String {
     let trimmed = raw_url.trim();
-    let (scheme, rest) = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    // `get` instead of a slice: the text can be an error message, and a multi-byte character
+    // across the probed offset would make a slice panic.
+    let has_prefix = |prefix: &str| {
+        trimmed
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    };
+    let (scheme, rest) = if has_prefix("https://") {
         ("https://", &trimmed[8..])
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    } else if has_prefix("http://") {
         ("http://", &trimmed[7..])
     } else {
         return "[REDACTED_URL]".to_owned();

@@ -1,0 +1,32 @@
+[resource]
+api_version = 2
+name = "americasm-tuning"
+version = "1.0.0"
+author = "AmericasM"
+description = "Driver-only tuning shop with a model-specific parts catalogue and saved builds."
+dependencies = ["americasm-lib", "americasm-compat-fivem"]
+
+[capabilities]
+nui = true
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@americasm-compat-fivem/shared/compat.lua"]
+client = ["@americasm-compat-fivem/client/compat.lua", "@americasm-compat-fivem/client/natives_named.lua", "@americasm-compat-fivem/client/install.lua"]
+
+[scripts]
+shared = ["shop.lua"]
+server = ["server.lua"]
+client = ["client.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "safe"
+files = ["ui/index.html", "ui/shop.css", "ui/shop.js"]
+
+[exports]
+server = [
+    { name = "RegisterTuningPart", params = ["model: string", "category: string", "hash: string", "label: string"], returns = "boolean", description = "Registers a tested model-specific item using hexadecimal model and item hashes." },
+    { name = "PlanTune", params = ["model: string", "fitted: string", "choices: table", "previous?: string"], returns = "table", description = "Validates choices and returns removals and additions for a packed hex item list." },
+]

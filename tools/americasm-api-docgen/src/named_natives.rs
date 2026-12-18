@@ -66,6 +66,43 @@ fn param_base(code: char) -> &'static str {
     }
 }
 
+/// Lua parameters `(name, type)` and extra out-parameter return types of one named native.
+pub fn signature(n: &NamedNative) -> (Vec<(String, &'static str)>, Vec<&'static str>) {
+    let mut names: Vec<(String, &'static str)> = Vec::new();
+    let mut outs: Vec<&'static str> = Vec::new();
+    let mut counts = std::collections::BTreeMap::<&str, u32>::new();
+    for (i, c) in n.params.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            outs.push(lua_type(c));
+            continue;
+        }
+        if c == 'v' {
+            for axis in ["x", "y", "z"] {
+                let k = counts.entry(axis).or_default();
+                *k += 1;
+                let name = if *k == 1 { axis.to_owned() } else { format!("{axis}{k}") };
+                names.push((name, "number"));
+            }
+            continue;
+        }
+        let base = param_base(c);
+        let name = if base == "p" {
+            format!("p{i}")
+        } else {
+            let k = counts.entry(base).or_default();
+            *k += 1;
+            if *k == 1 { base.to_owned() } else { format!("{base}{k}") }
+        };
+        names.push((name, lua_type(c)));
+    }
+    (names, outs)
+}
+
+/// Lua type of a native's own return value, or `None` when it returns nothing.
+pub fn return_type(n: &NamedNative) -> Option<&'static str> {
+    (n.ret != '0').then(|| lua_type(n.ret))
+}
+
 /// Renders the `---@meta` stub for all named natives.
 pub fn render_named_natives_luals(natives: &[NamedNative]) -> String {
     let mut out = format!(
@@ -79,33 +116,7 @@ pub fn render_named_natives_luals(natives: &[NamedNative]) -> String {
         natives.len()
     );
     for n in natives {
-        let mut names: Vec<(String, &'static str)> = Vec::new();
-        let mut outs: Vec<&'static str> = Vec::new();
-        let mut counts = std::collections::BTreeMap::<&str, u32>::new();
-        for (i, c) in n.params.chars().enumerate() {
-            if c.is_ascii_uppercase() {
-                outs.push(lua_type(c));
-                continue;
-            }
-            if c == 'v' {
-                for axis in ["x", "y", "z"] {
-                    let k = counts.entry(axis).or_default();
-                    *k += 1;
-                    let name = if *k == 1 { axis.to_owned() } else { format!("{axis}{k}") };
-                    names.push((name, "number"));
-                }
-                continue;
-            }
-            let base = param_base(c);
-            let name = if base == "p" {
-                format!("p{i}")
-            } else {
-                let k = counts.entry(base).or_default();
-                *k += 1;
-                if *k == 1 { base.to_owned() } else { format!("{base}{k}") }
-            };
-            names.push((name, lua_type(c)));
-        }
+        let (names, outs) = signature(n);
         out.push_str(&format!("--- [client] Native {}.\n", n.hash));
         for (name, ty) in &names {
             out.push_str(&format!("---@param {name} {ty}\n"));

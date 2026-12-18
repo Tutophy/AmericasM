@@ -60,6 +60,7 @@ pub const VK_ESCAPE: u32 = 0x1B;
 pub const VK_UP: u32 = 0x26;
 pub const VK_DOWN: u32 = 0x28;
 pub const VK_A: u32 = 0x41;
+pub const VK_C: u32 = 0x43;
 pub const VK_N: u32 = 0x4E;
 pub const VK_T: u32 = 0x54;
 pub const VK_V: u32 = 0x56;
@@ -673,6 +674,13 @@ where
                         let clean = sanitize_clipboard_text(&raw, MAX_CLIPBOARD_PASTE_LEN);
                         ui.on_paste(&clean);
                     }
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
+                if tracker.ctrl_held && vk == VK_C {
+                    ui.on_copy(now);
                     return InputDispatchResult {
                         consumed: true,
                         command: None,
@@ -1941,6 +1949,40 @@ mod qa_fix_tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn ctrl_c_in_the_console_copies_and_types_nothing() {
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        ui.enter_world();
+        ui.toggle_console();
+        ui.console_input = "status".to_owned();
+        let mut tracker = InputTracker::default();
+        let now = Instant::now();
+        for (msg, wparam) in [
+            (WM_KEYDOWN, VK_CONTROL as usize),
+            (WM_KEYDOWN, VK_A as usize),
+            (WM_KEYDOWN, VK_C as usize),
+            (WM_CHAR, 3),
+            (WM_KEYUP, VK_CONTROL as usize),
+        ] {
+            let out = process_window_message_with_nui(
+                &mut ui,
+                &mut tracker,
+                NuiInputGate::default(),
+                msg,
+                wparam,
+                1,
+                None,
+                (1920, 1080),
+                now,
+                || None,
+            );
+            assert!(out.consumed, "{msg:#x} {wparam:#x}");
+        }
+        let copied = crate::overlay_ui::TEST_CLIPBOARD.with(|c| c.borrow_mut().take());
+        assert_eq!(copied.as_deref(), Some("status"));
+        assert_eq!(ui.console_input, "status");
     }
 
     #[test]

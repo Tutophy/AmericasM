@@ -331,6 +331,86 @@ pub fn parse_masterlist_trust_json(body: &str) -> HashMap<String, MasterlistServ
     out
 }
 
+/// Parses each listed server's language (`"locale":"pt-BR"`, or `null` with
+/// `"international":true`) from a `/v1/servers` body, keyed by canonical endpoint. Only servers
+/// with a valid tag are in the map: a missing or invalid locale is international, as is every
+/// server on a directory that sends no locales.
+pub fn parse_masterlist_locale_json(body: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut r = JsonSliceReader::new(body);
+    r.skip_ws();
+    if r.peek() != Some('[') {
+        return out;
+    }
+    r.advance();
+    let mut seen = 0usize;
+    while seen < 4096 {
+        r.skip_ws();
+        if r.peek() != Some('{') {
+            break;
+        }
+        let Some(obj_str) = r.read_balanced_object() else {
+            break;
+        };
+        seen += 1;
+        if let Some((endpoint, tag)) = parse_single_server_locale(obj_str) {
+            out.insert(crate::hub::catalog::canonical_endpoint_key(&endpoint), tag);
+        }
+        r.skip_ws();
+        match r.peek() {
+            Some(',') => r.advance(),
+            _ => break,
+        }
+    }
+    out
+}
+
+fn parse_single_server_locale(obj_json: &str) -> Option<(String, String)> {
+    let mut r = JsonSliceReader::new(obj_json);
+    r.skip_ws();
+    if r.peek() != Some('{') {
+        return None;
+    }
+    r.advance();
+    let mut endpoint = None;
+    let mut locale = None;
+    let mut international = false;
+    loop {
+        r.skip_ws();
+        if matches!(r.peek(), Some('}') | None) {
+            break;
+        }
+        let key = r.read_string()?;
+        r.skip_ws();
+        if r.peek() != Some(':') {
+            return None;
+        }
+        r.advance();
+        r.skip_ws();
+        match key.as_str() {
+            "endpoint" => endpoint = r.read_string(),
+            "locale" if r.peek() == Some('"') => locale = r.read_string(),
+            "international" => international = r.read_bool().unwrap_or(false),
+            _ => {
+                if !r.skip_value() {
+                    return None;
+                }
+            }
+        }
+        r.skip_ws();
+        match r.peek() {
+            Some(',') => r.advance(),
+            Some('}') => break,
+            _ => return None,
+        }
+    }
+    if international {
+        return None;
+    }
+    let tag = americasm_proto::normalize_language_tag(&locale?)?;
+    Some((endpoint?, tag))
+}
+
 fn parse_single_server_trust_object(obj_json: &str) -> Option<(String, MasterlistServerTrust)> {
     let mut r = JsonSliceReader::new(obj_json);
     r.skip_ws();
@@ -740,6 +820,28 @@ pub fn is_internal_trust_or_size_tag(tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_locales_are_read_by_endpoint_and_missing_means_international() {
+        let body = r#"[
+            {"server_id":"cta:a","name":"Rio","endpoint":"203.0.113.5:30120","locale":"pt-BR","international":false,"trust":{"verified_identity":true}},
+            {"server_id":"cta:b","name":"World","endpoint":"203.0.113.6:30120","locale":null,"international":true},
+            {"server_id":"cta:c","name":"Old","endpoint":"203.0.113.7:30120"},
+            {"server_id":"cta:d","name":"Odd","endpoint":"203.0.113.8:30120","locale":"pt_br"},
+            {"server_id":"cta:e","name":"Bad","endpoint":"203.0.113.9:30120","locale":"pt-BR,en-US"}
+        ]"#;
+        let map = parse_masterlist_locale_json(body);
+        let key = |ep: &str| crate::hub::catalog::canonical_endpoint_key(ep);
+        assert_eq!(map.get(&key("203.0.113.5:30120")).map(String::as_str), Some("pt-BR"));
+        assert_eq!(map.get(&key("203.0.113.8:30120")).map(String::as_str), Some("pt-BR"));
+        assert!(!map.contains_key(&key("203.0.113.6:30120")));
+        assert!(!map.contains_key(&key("203.0.113.7:30120")));
+        assert!(!map.contains_key(&key("203.0.113.9:30120")), "a list is international");
+        assert_eq!(map.len(), 2);
+        // The trust of the same body still reads.
+        assert!(parse_masterlist_trust_json(body).contains_key(&key("203.0.113.5:30120")));
+        assert!(parse_masterlist_locale_json("not json").is_empty());
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_cache_dir(label: &str) -> PathBuf {

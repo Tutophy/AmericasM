@@ -1,14 +1,17 @@
-//! Sounds that resource scripts play for one player (`PlayPlayerSound`).
+//! Sounds that resource scripts play for one player (`PlayPlayerSound`, `PlayAudioStream`).
 //!
 //! Files are decoded once (`.wav` PCM/float, `.ogg` Vorbis) into 48 kHz stereo and mixed on a
 //! small pump thread into their own output stream, apart from the game's sound, so a script can
-//! quiet the game and still be heard.
+//! quiet the game and still be heard. Streams (internet radio, long music files) are decoded
+//! while they play, see [`crate::audio_stream`]. Each sound has a volume and a left and right
+//! gain, which the client sets from where the sound is in the world.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::audio_stream::{PRIME_SAMPLES, StreamEvent, StreamFeed, StreamSource, run_decoder};
 use crate::ring::SpscPcmRing;
 use crate::wasapi::{AudioBackendMode, WasapiBackend};
 
@@ -20,6 +23,10 @@ pub const MAX_SCRIPT_SOUND_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_SCRIPT_SOUND_SECONDS: u32 = 180;
 /// Most sounds playing at once; a new one past this ends the oldest.
 pub const MAX_SCRIPT_VOICES: usize = 16;
+/// Most streams playing at once (each holds a download); a new one past this ends the oldest.
+pub const MAX_SCRIPT_STREAMS: usize = 8;
+/// Frames a left or right gain takes to move all the way (50 ms), so moving sounds never click.
+const PLACE_SLEW_FRAMES: f32 = SCRIPT_SOUND_RATE_HZ as f32 / 20.0;
 /// Fade used when a sound is stopped, so it never clicks.
 const STOP_FADE_FRAMES: u32 = SCRIPT_SOUND_RATE_HZ / 50;
 /// Audio kept queued for the output stream.
@@ -184,18 +191,113 @@ pub fn decode_sound(file_name: &str, bytes: &[u8]) -> Result<SoundPcm, String> {
     Ok(Arc::from(pcm))
 }
 
+/// Where a voice's audio comes from.
+#[derive(Clone, Debug)]
+enum VoiceAudio {
+    Pcm(SoundPcm),
+    /// Decoded while it plays. `primed` once enough is buffered; it goes back to buffering
+    /// when the feed runs dry.
+    Stream { feed: Arc<StreamFeed>, primed: bool },
+}
+
 #[derive(Clone, Debug)]
 struct Voice {
     resource: String,
     sound_id: u32,
-    pcm: SoundPcm,
+    audio: VoiceAudio,
     frame: usize,
     gain: f32,
+    /// Left and right gain from the sound's place (1, 1 when it has none).
+    place: [f32; 2],
+    /// The gains in use, moving towards `place`.
+    place_now: [f32; 2],
     looped: bool,
     fade_in_frames: u32,
     faded_in: u32,
     /// Frames left of the stop fade, once stopping.
     stopping: Option<u32>,
+}
+
+impl Voice {
+    fn new(resource: &str, sound_id: u32, audio: VoiceAudio, volume: f32, fade_in_secs: f32) -> Self {
+        let fade = if fade_in_secs.is_finite() {
+            (fade_in_secs.clamp(0.0, 30.0) * SCRIPT_SOUND_RATE_HZ as f32) as u32
+        } else {
+            0
+        };
+        Self {
+            resource: resource.to_owned(),
+            sound_id,
+            audio,
+            frame: 0,
+            gain: unit_gain(volume),
+            place: [1.0; 2],
+            place_now: [1.0; 2],
+            looped: false,
+            fade_in_frames: fade,
+            faded_in: 0,
+            stopping: None,
+        }
+    }
+
+    fn is(&self, resource: &str, sound_id: u32) -> bool {
+        self.resource == resource && self.sound_id == sound_id
+    }
+
+    fn is_stream(&self) -> bool {
+        matches!(self.audio, VoiceAudio::Stream { .. })
+    }
+
+    /// Whether the voice is done and can go.
+    fn finished(&self) -> bool {
+        if self.stopping == Some(0) {
+            return true;
+        }
+        match &self.audio {
+            VoiceAudio::Pcm(pcm) => {
+                let total = pcm.len() / 2;
+                total == 0 || (!self.looped && self.frame >= total)
+            }
+            VoiceAudio::Stream { feed, .. } => feed.drained(),
+        }
+    }
+
+    /// Ends the voice's decoder, if it has one.
+    fn release(&self) {
+        if let VoiceAudio::Stream { feed, .. } = &self.audio {
+            feed.cancel();
+        }
+    }
+
+    /// The next frame's gains (volume, fades and place), or `None` once the stop fade is over.
+    fn frame_gains(&mut self) -> Option<[f32; 2]> {
+        let mut g = self.gain;
+        if self.faded_in < self.fade_in_frames {
+            g *= self.faded_in as f32 / self.fade_in_frames as f32;
+            self.faded_in += 1;
+        }
+        if let Some(left) = self.stopping.as_mut() {
+            if *left == 0 {
+                return None;
+            }
+            g *= *left as f32 / STOP_FADE_FRAMES as f32;
+            *left -= 1;
+        }
+        let step = 1.0 / PLACE_SLEW_FRAMES;
+        for (now, want) in self.place_now.iter_mut().zip(self.place) {
+            *now += (want - *now).clamp(-step, step);
+        }
+        Some([g * self.place_now[0], g * self.place_now[1]])
+    }
+}
+
+/// A volume as a gain: `0.0..=1.0`, anything else full.
+fn unit_gain(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
 }
 
 /// Mixes the playing sounds; no output device, so it can be tested anywhere.
@@ -221,7 +323,34 @@ impl ScriptSoundMixer {
     pub fn is_playing(&self, resource: &str, sound_id: u32) -> bool {
         self.voices
             .iter()
-            .any(|v| v.resource == resource && v.sound_id == sound_id && v.stopping.is_none())
+            .any(|v| v.is(resource, sound_id) && v.stopping.is_none())
+    }
+
+    /// Removes the voices `drop` picks, ending their decoders.
+    fn remove_where(&mut self, mut drop: impl FnMut(&Voice) -> bool) {
+        self.voices.retain(|v| {
+            let gone = drop(v);
+            if gone {
+                v.release();
+            }
+            !gone
+        });
+    }
+
+    fn add(&mut self, voice: Voice) {
+        let (resource, sound_id) = (voice.resource.clone(), voice.sound_id);
+        self.remove_where(|v| v.is(&resource, sound_id));
+        let streams = self.voices.iter().filter(|v| v.is_stream()).count();
+        if voice.is_stream()
+            && streams >= MAX_SCRIPT_STREAMS
+            && let Some(i) = self.voices.iter().position(Voice::is_stream)
+        {
+            self.voices.remove(i).release();
+        }
+        if self.voices.len() >= MAX_SCRIPT_VOICES {
+            self.voices.remove(0).release();
+        }
+        self.voices.push(voice);
     }
 
     /// Starts a sound. The same id from the same resource replaces the old one.
@@ -234,31 +363,40 @@ impl ScriptSoundMixer {
         looped: bool,
         fade_in_secs: f32,
     ) {
-        self.voices
-            .retain(|v| !(v.resource == resource && v.sound_id == sound_id));
-        if self.voices.len() >= MAX_SCRIPT_VOICES {
-            self.voices.remove(0);
-        }
-        let fade = if fade_in_secs.is_finite() {
-            (fade_in_secs.clamp(0.0, 30.0) * SCRIPT_SOUND_RATE_HZ as f32) as u32
-        } else {
-            0
+        let mut voice = Voice::new(resource, sound_id, VoiceAudio::Pcm(pcm), volume, fade_in_secs);
+        voice.looped = looped;
+        self.add(voice);
+    }
+
+    /// Starts a stream fed by a decoder. The same id from the same resource replaces the old
+    /// sound; a stream past [`MAX_SCRIPT_STREAMS`] ends the oldest stream.
+    pub fn play_stream(
+        &mut self,
+        resource: &str,
+        sound_id: u32,
+        feed: Arc<StreamFeed>,
+        volume: f32,
+        fade_in_secs: f32,
+    ) {
+        let audio = VoiceAudio::Stream {
+            feed,
+            primed: false,
         };
-        self.voices.push(Voice {
-            resource: resource.to_owned(),
-            sound_id,
-            pcm,
-            frame: 0,
-            gain: if volume.is_finite() {
-                volume.clamp(0.0, 1.0)
-            } else {
-                1.0
-            },
-            looped,
-            fade_in_frames: fade,
-            faded_in: 0,
-            stopping: None,
-        });
+        self.add(Voice::new(resource, sound_id, audio, volume, fade_in_secs));
+    }
+
+    /// Changes a playing sound's volume (`0.0..=1.0`).
+    pub fn set_volume(&mut self, resource: &str, sound_id: u32, volume: f32) {
+        for v in self.voices.iter_mut().filter(|v| v.is(resource, sound_id)) {
+            v.gain = unit_gain(volume);
+        }
+    }
+
+    /// Sets a playing sound's left and right gain from its place (`[1.0, 1.0]`: no place).
+    pub fn set_place(&mut self, resource: &str, sound_id: u32, place: [f32; 2]) {
+        for v in self.voices.iter_mut().filter(|v| v.is(resource, sound_id)) {
+            v.place = place.map(unit_gain);
+        }
     }
 
     /// Notes that `sound_id` will start once decoded.
@@ -284,8 +422,9 @@ impl ScriptSoundMixer {
         self.pending
             .retain(|(r, id)| !(r == resource && *id == sound_id));
         for v in &mut self.voices {
-            if v.resource == resource && v.sound_id == sound_id && v.stopping.is_none() {
+            if v.is(resource, sound_id) && v.stopping.is_none() {
                 v.stopping = Some(STOP_FADE_FRAMES);
+                v.release();
             }
         }
     }
@@ -296,13 +435,14 @@ impl ScriptSoundMixer {
         for v in &mut self.voices {
             if v.resource == resource && v.stopping.is_none() {
                 v.stopping = Some(STOP_FADE_FRAMES);
+                v.release();
             }
         }
     }
 
     /// Ends every sound at once (disconnect).
     pub fn clear(&mut self) {
-        self.voices.clear();
+        self.remove_where(|_| true);
         self.pending.clear();
     }
 
@@ -310,40 +450,59 @@ impl ScriptSoundMixer {
     pub fn mix(&mut self, out: &mut [i16]) {
         let frames = out.len() / 2;
         let mut acc = vec![0f32; frames * 2];
+        let mut chunk = Vec::new();
         for v in &mut self.voices {
-            let total = v.pcm.len() / 2;
-            for f in 0..frames {
-                if total == 0 {
-                    break;
-                }
-                if v.frame >= total {
-                    if v.looped {
-                        v.frame = 0;
-                    } else {
-                        break;
+            match v.audio.clone() {
+                VoiceAudio::Pcm(pcm) => {
+                    let total = pcm.len() / 2;
+                    for f in 0..frames {
+                        if total == 0 {
+                            break;
+                        }
+                        if v.frame >= total {
+                            if v.looped {
+                                v.frame = 0;
+                            } else {
+                                break;
+                            }
+                        }
+                        let Some([gl, gr]) = v.frame_gains() else {
+                            break;
+                        };
+                        acc[f * 2] += f32::from(pcm[v.frame * 2]) * gl;
+                        acc[f * 2 + 1] += f32::from(pcm[v.frame * 2 + 1]) * gr;
+                        v.frame += 1;
                     }
                 }
-                let mut g = v.gain;
-                if v.faded_in < v.fade_in_frames {
-                    g *= v.faded_in as f32 / v.fade_in_frames as f32;
-                    v.faded_in += 1;
-                }
-                if let Some(left) = v.stopping.as_mut() {
-                    if *left == 0 {
-                        break;
+                VoiceAudio::Stream { feed, primed } => {
+                    let ready = primed || feed.buffered() >= PRIME_SAMPLES || feed.finished();
+                    if !ready {
+                        if v.stopping.is_some() {
+                            // Nothing to fade out yet: done at once.
+                            v.stopping = Some(0);
+                        }
+                        continue;
                     }
-                    g *= *left as f32 / STOP_FADE_FRAMES as f32;
-                    *left -= 1;
+                    chunk.clear();
+                    chunk.resize(frames * 2, 0);
+                    let got = feed.take(&mut chunk) / 2;
+                    // Ran dry while the decoder still works: gather again before playing on.
+                    let primed = got == frames || feed.finished();
+                    v.audio = VoiceAudio::Stream {
+                        feed: Arc::clone(&feed),
+                        primed,
+                    };
+                    for f in 0..got {
+                        let Some([gl, gr]) = v.frame_gains() else {
+                            break;
+                        };
+                        acc[f * 2] += f32::from(chunk[f * 2]) * gl;
+                        acc[f * 2 + 1] += f32::from(chunk[f * 2 + 1]) * gr;
+                    }
                 }
-                acc[f * 2] += f32::from(v.pcm[v.frame * 2]) * g;
-                acc[f * 2 + 1] += f32::from(v.pcm[v.frame * 2 + 1]) * g;
-                v.frame += 1;
             }
         }
-        self.voices.retain(|v| {
-            let total = v.pcm.len() / 2;
-            v.stopping != Some(0) && (v.looped || v.frame < total) && total > 0
-        });
+        self.remove_where(Voice::finished);
         for (o, a) in out.iter_mut().zip(acc) {
             *o = a.clamp(-32_768.0, 32_767.0) as i16;
         }
@@ -462,6 +621,47 @@ impl ScriptSoundPlayer {
         if spawned.is_err() {
             self.mixer().take_expected(resource, sound_id);
         }
+    }
+
+    /// Plays `source` while it decodes on its own thread. `on_event` hears when it starts,
+    /// ends or fails (from that thread); never after the sound was stopped or replaced.
+    pub fn play_stream(
+        &mut self,
+        resource: &str,
+        sound_id: u32,
+        source: StreamSource,
+        volume: f32,
+        fade_in_secs: f32,
+        on_event: impl Fn(StreamEvent) + Send + Sync + 'static,
+    ) {
+        self.ensure_started();
+        let feed = Arc::new(StreamFeed::new());
+        let decoder_feed = Arc::clone(&feed);
+        let spawned = std::thread::Builder::new()
+            .name("americasm-audio-stream".to_owned())
+            .spawn(move || {
+                run_decoder(&source, &decoder_feed, &|ev| {
+                    if !decoder_feed.is_cancelled() {
+                        on_event(ev);
+                    }
+                });
+            });
+        if spawned.is_ok() {
+            self.mixer()
+                .play_stream(resource, sound_id, feed, volume, fade_in_secs);
+        }
+    }
+
+    pub fn set_volume(&mut self, resource: &str, sound_id: u32, volume: f32) {
+        self.mixer().set_volume(resource, sound_id, volume);
+    }
+
+    pub fn set_place(&mut self, resource: &str, sound_id: u32, place: [f32; 2]) {
+        self.mixer().set_place(resource, sound_id, place);
+    }
+
+    pub fn is_playing(&self, resource: &str, sound_id: u32) -> bool {
+        self.mixer().is_playing(resource, sound_id)
     }
 
     pub fn stop(&mut self, resource: &str, sound_id: u32) {
@@ -640,6 +840,54 @@ mod tests {
         });
         assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streams_buffer_first_follow_volume_and_place_and_end_with_their_feed() {
+        let mut m = ScriptSoundMixer::new();
+        let feed = Arc::new(StreamFeed::new());
+        m.play_stream("radio", 1, Arc::clone(&feed), 0.5, 0.0);
+        let mut out = vec![0i16; 2 * 100];
+        feed.push(&[1000; 200]);
+        m.mix(&mut out);
+        assert!(out.iter().all(|&s| s == 0), "waits until half a second is buffered");
+        feed.push(&vec![1000; PRIME_SAMPLES]);
+        m.mix(&mut out);
+        assert!(out.iter().all(|&s| s == 500));
+
+        // Moving the sound to the left eases the right side down instead of jumping.
+        m.set_place("radio", 1, [1.0, 0.0]);
+        m.set_volume("radio", 1, 1.0);
+        let mut long = vec![0i16; 2 * (PLACE_SLEW_FRAMES as usize + 10)];
+        m.mix(&mut long);
+        assert_eq!(long[0], 1000);
+        assert!(long[1] > 900 && long[1] < 1000, "right starts near full: {}", long[1]);
+        assert_eq!(*long.last().unwrap(), 0, "right side reached silence");
+        assert_eq!(long[long.len() - 2], 1000);
+
+        // The decoder ends: what is buffered plays, then the voice goes.
+        feed.finish();
+        let mut rest = vec![0i16; 2 * 24_000];
+        m.mix(&mut rest);
+        assert_eq!(m.playing(), 0);
+
+        // Stopping a stream ends its decoder, and the stream cap ends the oldest one.
+        let feeds: Vec<_> = (0..=MAX_SCRIPT_STREAMS as u32)
+            .map(|id| {
+                let f = Arc::new(StreamFeed::new());
+                m.play_stream("radio", 10 + id, Arc::clone(&f), 1.0, 0.0);
+                f
+            })
+            .collect();
+        assert!(feeds[0].is_cancelled());
+        assert!(!feeds[1].is_cancelled());
+        assert_eq!(m.playing(), MAX_SCRIPT_STREAMS);
+        m.stop("radio", 11);
+        assert!(feeds[1].is_cancelled());
+        m.mix(&mut out);
+        assert!(!m.is_playing("radio", 11), "a stream stopped before it buffered ends at once");
+        m.clear();
+        assert!(feeds.iter().all(|f| f.is_cancelled()));
     }
 
     #[test]

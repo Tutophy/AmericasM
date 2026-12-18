@@ -516,7 +516,18 @@ pub struct ResolvedCombatVehicleSync {
     pub veh_set_door_open: Option<usize>,
     pub veh_set_door_shut: Option<usize>,
     pub veh_door_set_open_ratio: Option<usize>,
-    pub veh_set_tyre_burst: Option<usize>,
+    /// `fn(veh, key: u32, set_lock: u8, value: u8, timer_mode: i32, ms: u32)`: one key of a
+    /// vehicle's light state (indicators, hazards, brake lights). The signatures file named it
+    /// `veh_set_tyre_burst` before the 4.0 RE.
+    pub veh_light_key_set: Option<usize>,
+    /// `fn(light_state_comp, key: u32) -> bool` (optional, not in [`Self::resolved_count`]).
+    pub veh_light_key_get: Option<usize>,
+    /// 4.0 dent sync (optional, not in [`Self::resolved_count`]): `fn(entity) -> root`,
+    /// `fn(frag_inst, donor, flags) -> bool` that creates a dent cage, and
+    /// `fn(cage, src, first, count)` that writes cage points.
+    pub deform_entity_root: Option<usize>,
+    pub deform_ensure: Option<usize>,
+    pub deform_set_points: Option<usize>,
     pub veh_set_window_state: Option<usize>,
     pub veh_comp_lights_get: Option<usize>,
     pub veh_comp_siren_get: Option<usize>,
@@ -546,6 +557,14 @@ pub struct ResolvedCombatVehicleSync {
     pub veh_set_plate_text: Option<usize>,
     pub door_system_find_by_hash: Option<usize>,
     pub door_system_set_state: Option<usize>,
+    /// A car's gearbox (`vehicle_gearbox`; optional, not in [`Self::resolved_count`]):
+    /// `fn(handle: *const [u64; 2]) -> *mut CVehicle` (null for anything else), the gearbox
+    /// component by entity id, the game's max/min gear setter, and the top speed estimate whose
+    /// pattern pins the ratio layout.
+    pub veh_from_ref: Option<usize>,
+    pub veh_comp_gearbox_get: Option<usize>,
+    pub veh_gearbox_set_range: Option<usize>,
+    pub veh_gearbox_top_speed: Option<usize>,
 }
 
 impl ResolvedCombatVehicleSync {
@@ -654,7 +673,11 @@ impl ResolvedCombatVehicleSync {
             veh_set_door_open: get(&["veh_set_door_open"]),
             veh_set_door_shut: get(&["veh_set_door_shut"]),
             veh_door_set_open_ratio: get(&["veh_door_set_open_ratio"]),
-            veh_set_tyre_burst: get(&["veh_set_tyre_burst"]),
+            veh_light_key_set: get(&["veh_light_key_set", "veh_set_tyre_burst"]),
+            veh_light_key_get: get(&["veh_light_key_get"]),
+            deform_entity_root: get(&["deform_entity_root"]),
+            deform_ensure: get(&["deform_ensure"]),
+            deform_set_points: get(&["deform_set_points"]),
             veh_set_window_state: get(&["veh_set_window_state"]),
             veh_comp_lights_get: get(&["veh_comp_lights_get"]),
             veh_comp_siren_get: get(&["veh_comp_siren_get"]),
@@ -677,6 +700,10 @@ impl ResolvedCombatVehicleSync {
             veh_set_plate_text: get(&["veh_set_plate_text"]),
             door_system_find_by_hash: get(&["door_system_find_by_hash"]),
             door_system_set_state: get(&["door_system_set_state"]),
+            veh_from_ref: get(&["veh_from_ref"]),
+            veh_comp_gearbox_get: get(&["veh_comp_gearbox_get"]),
+            veh_gearbox_set_range: get(&["veh_gearbox_set_range"]),
+            veh_gearbox_top_speed: get(&["veh_gearbox_top_speed"]),
         }
     }
 
@@ -717,7 +744,7 @@ impl ResolvedCombatVehicleSync {
             self.veh_set_door_open,
             self.veh_set_door_shut,
             self.veh_door_set_open_ratio,
-            self.veh_set_tyre_burst,
+            self.veh_light_key_set,
             self.veh_set_window_state,
             self.veh_comp_lights_get,
             self.veh_comp_siren_get,
@@ -816,7 +843,10 @@ pub struct ResolvedWorld3dSync {
     pub object_desc_init: Option<usize>,
     pub object_create_from_desc: Option<usize>,
     pub object_delete: Option<usize>,
+    pub projectile_pool: Option<usize>,
     pub object_pool: Option<usize>,
+    pub entity_frag_inst: Option<usize>,
+    pub frag_break_all_groups: Option<usize>,
     /// Running screen effects: the global holding the first entry, the end address, and the
     /// stop function `fn(hash: u32, group: u32)`.
     pub screen_effect_list_head: Option<usize>,
@@ -1063,7 +1093,10 @@ impl ResolvedWorld3dSync {
             object_desc_init: get(&["object_desc_init"]),
             object_create_from_desc: get(&["object_create_from_desc"]),
             object_delete: get(&["object_delete"]),
+            projectile_pool: get(&["projectile_pool"]),
             object_pool: get(&["object_pool"]),
+            entity_frag_inst: get(&["entity_frag_inst"]),
+            frag_break_all_groups: get(&["frag_break_all_groups"]),
             screen_effect_list_head: get(&["screen_effect_list_head"]),
             screen_effect_list_end: get(&["screen_effect_list_end"]),
             screen_effect_stop: get(&["screen_effect_stop"]),

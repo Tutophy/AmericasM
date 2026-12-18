@@ -173,6 +173,26 @@ impl JsScriptRuntime {
         &mut self,
         ev: &ScriptEvent,
         host: &dyn ScriptHostApi,
+        bridge: Option<&mut dyn ExportBridge>,
+    ) -> Result<(), ScriptError> {
+        self.dispatch_to(None, ev, host, bridge)
+    }
+
+    /// Sends an event only to its owning resource, even when other VMs listen for it.
+    pub fn dispatch_event_to_resource(
+        &mut self,
+        resource: &str,
+        ev: &ScriptEvent,
+        host: &dyn ScriptHostApi,
+    ) -> Result<(), ScriptError> {
+        self.dispatch_to(Some(resource), ev, host, None)
+    }
+
+    fn dispatch_to(
+        &mut self,
+        target: Option<&str>,
+        ev: &ScriptEvent,
+        host: &dyn ScriptHostApi,
         mut bridge: Option<&mut dyn ExportBridge>,
     ) -> Result<(), ScriptError> {
         // Automatically validate network events against any declared typed schema BEFORE
@@ -228,7 +248,10 @@ impl JsScriptRuntime {
         } else {
             js_args.clone()
         };
-        let res_names: Vec<String> = self.vms.keys().cloned().collect();
+        let res_names: Vec<String> = match target {
+            Some(resource) => vec![resource.to_owned()],
+            None => self.vms.keys().cloned().collect(),
+        };
         // A failing VM must not stop delivery to the remaining VMs; report the first error.
         let mut first_err: Option<ScriptError> = None;
 

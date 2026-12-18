@@ -235,14 +235,14 @@ impl StandaloneOverlayUi {
         let matches = |name: &str| filter.is_empty() || name.to_ascii_lowercase().contains(&filter);
         let dev = self.dev.dev_mode();
         let mut out = Vec::new();
-        let cmds: Vec<_> = COMMANDS.iter().filter(|c| matches(c.name)).collect();
+        // Developer commands and variables are left out without developer mode.
+        let cmds: Vec<_> = COMMANDS
+            .iter()
+            .filter(|c| (dev || !c.dev_only) && matches(c.name))
+            .collect();
         out.push(format!("COMMANDS ({}):", cmds.len()));
         for c in cmds {
-            let tag = match (c.dev_only, dev) {
-                (true, true) => " [dev]",
-                (true, false) => " [dev, locked]",
-                _ => "",
-            };
+            let tag = if c.dev_only { " [dev]" } else { "" };
             out.push(format!("  {:<44} {}{tag}", c.usage, c.help));
         }
         let res: Vec<_> = self
@@ -267,7 +267,9 @@ impl StandaloneOverlayUi {
             .vars
             .list()
             .into_iter()
-            .filter(|v| matches(&v.name))
+            .filter(|v| {
+                (dev || !builtin_var(&v.name).is_some_and(|s| s.dev_only)) && matches(&v.name)
+            })
             .collect();
         out.push(format!("VARIABLES ({}):", list.len()));
         for v in list {
@@ -297,8 +299,10 @@ impl StandaloneOverlayUi {
     fn print_help(&mut self, topic: &str) {
         let topic = topic.trim();
         if topic.is_empty() {
+            let dev = self.dev.dev_mode();
             let usages: Vec<String> = COMMANDS
                 .iter()
+                .filter(|c| dev || !c.dev_only)
                 .map(|c| c.usage.to_ascii_uppercase())
                 .collect();
             self.push_console_log(format!("COMMANDS: {}", usages.join(" | ")));
@@ -646,7 +650,9 @@ mod tests {
         ui.execute_console_command("cmdlist");
         assert!(has_line(&ui, "COMMANDS ("));
         assert!(has_line(&ui, "connect <host>"));
-        assert!(has_line(&ui, "strmem") && has_line(&ui, "[dev, locked]"));
+        // Without developer mode its commands and variables are left out.
+        assert!(!has_line(&ui, "strmem") && !has_line(&ui, "[dev"));
+        assert!(!has_line(&ui, "resmon") && !has_line(&ui, "netEventLog"));
         assert!(has_line(&ui, "RESOURCE COMMANDS (1):"));
         assert!(
             ui.console_logs
@@ -670,6 +676,33 @@ mod tests {
         ui.execute_console_command("cmdlist bind");
         assert!(has_line(&ui, "rbind"));
         assert!(!has_line(&ui, "connect <host>"));
+    }
+
+    #[test]
+    fn cmdlist_and_help_show_developer_entries_only_in_developer_mode() {
+        let mut ui = ui();
+        ui.execute_console_command("help");
+        assert!(!has_line(&ui, "STRMEM") && !has_line(&ui, "NUI_DEVTOOLS"));
+        assert!(has_line(&ui, "DEVMODE"));
+        ui.apply_dev_stats(DevStats {
+            replicated: vec![("sv_devMode".to_owned(), "true".to_owned())],
+            ..DevStats::default()
+        });
+        ui.console_logs.clear();
+        ui.execute_console_command("help");
+        assert!(has_line(&ui, "STRMEM") && has_line(&ui, "NUI_DEVTOOLS"));
+        ui.execute_console_command("cmdlist");
+        assert!(
+            ui.console_logs
+                .iter()
+                .any(|l| l.contains("strmem") && l.contains("[dev]"))
+        );
+        assert!(
+            ui.console_logs
+                .iter()
+                .any(|l| l.contains("resmon") && l.contains("[dev]"))
+        );
+        assert!(has_line(&ui, "Developer mode: ON"));
     }
 
     #[test]

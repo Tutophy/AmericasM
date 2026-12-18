@@ -51,6 +51,8 @@ pub enum Id {
     HomeServer(usize),
     NewsTab(usize),
     Filter(u8),
+    /// A language pill (`hub::language::LANGUAGE_FILTERS`).
+    LangFilter(u8),
     ToggleHideEmpty,
     ToggleHideFull,
     Sort(u8),
@@ -90,6 +92,9 @@ pub enum Id {
     RestoreIdentity,
     OpenLogs,
     ExportCrash,
+    BugReportsToggle,
+    BugConsentYes,
+    BugConsentNo,
     AlertJoin(u64),
     AlertDismiss(u64),
     AlertConfirm(u64),
@@ -528,18 +533,11 @@ pub fn paint_button(g: &mut Gfx, r: R, b: &Btn<'_>) {
             WHITE
         }
         BtnKind::Secondary => {
-            let top = BG_SURFACE_HI.mix(hex(0x324054), b.hover).a(dim);
-            let bot = BG_SURFACE.mix(BG_SURFACE_HI, b.hover).a(dim);
+            let flat = BG_SURFACE.mix(hex(0x324054), b.hover).a(dim);
             if b.press > 0.35 && b.enabled {
                 g.round(rr, radius, BG_INSET_SOFT.a(dim));
             } else {
-                g.gradient(
-                    rr,
-                    radius,
-                    (rr.x, rr.y),
-                    (rr.x, rr.bottom()),
-                    &[(0.0, top), (1.0, bot)],
-                );
+                g.round(rr, radius, flat);
             }
             g.round_stroke(rr, radius, BORDER.mix(hex(0x465872), b.hover).a(dim), 1.0);
             g.fill(
@@ -590,7 +588,7 @@ pub fn paint_card(g: &mut Gfx, r: R, radius: f32) {
     );
 }
 
-/// Visual player capacity fill bar (`#5B8E1C -> #73B324`, amber >= 85%, red when full).
+/// Visual player capacity fill bar (flat green, amber >= 85%, red when full).
 pub fn paint_capacity_bar(g: &mut Gfx, r: R, players: u16, max_players: u16) {
     let rad = r.h / 2.0;
     g.round(r, rad, BG_INSET);
@@ -607,13 +605,7 @@ pub fn paint_capacity_bar(g: &mut Gfx, r: R, players: u16, max_players: u16) {
         } else if frac >= 0.85 {
             g.round(fr, rad, WARN);
         } else {
-            g.gradient(
-                fr,
-                rad,
-                (fr.x, fr.y),
-                (fr.right(), fr.y),
-                &[(0.0, GREEN), (1.0, GREEN_HI)],
-            );
+            g.round(fr, rad, GREEN);
         }
     }
 }

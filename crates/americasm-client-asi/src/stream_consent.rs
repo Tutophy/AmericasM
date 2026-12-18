@@ -125,7 +125,26 @@ impl ConsentStore {
     /// player being asked again next time.
     pub fn set(&mut self, endpoint: &str, choice: Choice) {
         self.remember(endpoint, choice);
-        let Some(path) = &self.path else { return };
+        if let Err(error) = self.save() {
+            crate::diag_log::log("stream_consent", &format!("could not save choice: {error}"));
+        }
+    }
+
+    pub fn forget(&mut self, endpoint: &str) -> std::io::Result<bool> {
+        let key = server_key(endpoint);
+        let Some(choice) = self.choices.remove(&key) else {
+            return Ok(false);
+        };
+        if let Err(error) = self.save() {
+            self.choices.insert(key, choice);
+            return Err(error);
+        }
+        self.order.retain(|entry| entry != &key);
+        Ok(true)
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        let Some(path) = &self.path else { return Ok(()) };
         let mut text = String::new();
         for key in &self.order {
             let word = match self.choices.get(key) {
@@ -138,9 +157,7 @@ impl ConsentStore {
             text.push_str(key);
             text.push('\n');
         }
-        if let Ok(path) = crate::sp_isolation::guard_mp_write_path_io(path) {
-            let _ = fs::write(path, text);
-        }
+        fs::write(crate::sp_isolation::guard_mp_write_path_io(path)?, text)
     }
 }
 

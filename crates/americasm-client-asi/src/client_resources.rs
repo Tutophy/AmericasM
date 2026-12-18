@@ -78,6 +78,10 @@ pub struct LocalPlayerNativeState {
     pub world_env: Option<americasm_scripting::WorldEnvView>,
     /// The game's pause menu, map or settings screen is up (`IsPauseMenuActive`).
     pub game_paused: bool,
+    /// The game's radio for the player (`GetPlayerRadioState`).
+    pub radio: americasm_scripting::GameRadioState,
+    /// The player's armor bar `0..=100`, `None` without worn armor (`GetPlayerArmour`).
+    pub armor: Option<f32>,
 }
 
 impl Default for LocalPlayerNativeState {
@@ -94,6 +98,8 @@ impl Default for LocalPlayerNativeState {
             vehicles: Vec::new(),
             world_env: None,
             game_paused: false,
+            radio: americasm_scripting::GameRadioState::default(),
+            armor: None,
         }
     }
 }
@@ -378,6 +384,8 @@ pub struct ClientResourceManager {
     native_host_set: bool,
     /// Which game screen effects `GetScreenEffects` and `StopScreenEffect` use.
     screen_effects_key: Option<crate::screen_effects::ScreenEffectAddrs>,
+    /// Which game gearbox access the gearbox functions use (see `ensure_gearbox`).
+    gearbox_key: Option<crate::vehicle_gearbox::GearboxAddrs>,
     vfs: MountTable,
     vfs_cache: Option<ResourceCacheStore>,
     nui: NuiManager,
@@ -453,12 +461,14 @@ impl ClientResourceManager {
         };
         let runtime = LuaScriptRuntime::new(ScriptSide::Client, sandbox);
         runtime.set_draw_host(Some(Arc::new(crate::script_draw::GameDrawHost::default())));
+        runtime.set_player_language(crate::system_language::read().as_deref());
         Self {
             runtime,
             host: InMemoryHostApi::new(),
             ground_probe_key: None,
             native_host_set: false,
             screen_effects_key: None,
+            gearbox_key: None,
             vfs: MountTable::new(),
             vfs_cache: None,
             nui: NuiManager::new_headless(),
@@ -913,7 +923,11 @@ impl ClientResourceManager {
 
     /// Executes the unblockable `Shift+Esc` emergency escape hatch releasing NUI focus & cursor.
     pub fn emergency_release_nui_focus(&mut self) {
-        if let Some(owner) = self.host.nui_focus_owner() {
+        // Releasing the owner hands focus to the next waiting lease, so release them all.
+        for _ in 0..64 {
+            let Some(owner) = self.host.nui_focus_owner() else {
+                break;
+            };
             let _ = self.host.release_nui_focus(&owner);
         }
         self.nui.user_emergency_release_focus_at(Instant::now());
@@ -944,6 +958,9 @@ impl ClientResourceManager {
         }
         crate::settings_tabs::server_tabs::resource_stopped(name);
         crate::script_audio::resource_stopped(name);
+        crate::native_prompts::resource_stopped(name);
+        crate::custom_radio::resource_stopped(name);
+        crate::script_cameras::resource_stopped(name);
         crate::overlay_d3d12::on_palette_resource_stopped(name);
         crate::overlay_d3d12::unregister_resource_hud_widgets(name);
         if self.loadscreen.as_ref().is_some_and(|ls| ls.resource == name) {
@@ -1095,6 +1112,8 @@ impl ClientResourceManager {
             })),
             count,
         );
+        self.runtime
+            .set_prompt_text_host(Some(Arc::new(crate::native_prompts::set_text)));
     }
 
     pub fn ensure_ground_probe(
@@ -1124,6 +1143,18 @@ impl ClientResourceManager {
         self.runtime.set_screen_effect_host(Some(Arc::new(
             crate::screen_effects::GameScreenEffects(addrs),
         )));
+    }
+
+    /// Attaches the game's gearbox access behind client `GetVehicleGear` and friends once per
+    /// set of addresses.
+    pub fn ensure_gearbox(&mut self, addrs: crate::vehicle_gearbox::GearboxAddrs) {
+        if self.gearbox_key == Some(addrs) {
+            return;
+        }
+        self.gearbox_key = Some(addrs);
+        crate::vehicle_gearbox::set_native_check_addrs(addrs);
+        self.runtime
+            .set_gearbox_host(Some(Arc::new(crate::vehicle_gearbox::GameGearbox(addrs))));
     }
 
     pub fn configure_kvp_dir(&mut self, kvp_dir: PathBuf) {
@@ -1482,6 +1513,8 @@ impl ClientResourceManager {
         // P1-4: Reset per-resource `InvokeNative*` per-tick call & watchdog-credit budgets once
         // at the start of every client script tick.
         self.runtime.reset_native_tick_budget();
+        // Script prompts: those of stopped resources go, the rest are shown this frame.
+        crate::native_prompts::tick();
         self.receive_sync_batch();
         if let Some(batch) = self.ready_batch.take() {
             self.syncing = false;
@@ -1542,6 +1575,11 @@ impl ClientResourceManager {
         let nui_callbacks_processed = inbound_nui.len();
         let mut player_block_nui_callbacks = Vec::new();
         for req in inbound_nui {
+            if req.callback == americasm_nui::BUG_JS_CALLBACK {
+                log_nui_js_error(&req.resource, &req.payload_json);
+                let _ = self.nui.reply_to_callback(&req.resource, req.req_id, true, "{}");
+                continue;
+            }
             if is_player_block_nui_callback(&req.callback) {
                 let (ok, reply_json) = if req.resource != "americasm-core-ui" {
                     (
@@ -1601,6 +1639,11 @@ impl ClientResourceManager {
         let processed = inbound_nui.len();
         let mut block_cbs = Vec::new();
         for req in inbound_nui {
+            if req.callback == americasm_nui::BUG_JS_CALLBACK {
+                log_nui_js_error(&req.resource, &req.payload_json);
+                let _ = self.nui.reply_to_callback(&req.resource, req.req_id, true, "{}");
+                continue;
+            }
             let (ok, reply_json) = if is_player_block_nui_callback(&req.callback) {
                 if req.resource != "americasm-core-ui" {
                     (
@@ -1630,6 +1673,27 @@ impl ClientResourceManager {
                 .reply_to_callback(&req.resource, req.req_id, ok, &reply_json);
         }
         (block_cbs, processed)
+    }
+
+    /// Fires a client-local event (no source player) at one client resource only.
+    pub fn dispatch_resource_event(
+        &mut self,
+        resource: &str,
+        name: &str,
+        args: Vec<ScriptValue>,
+    ) -> ClientScriptFlush {
+        if !self.active_bundles.contains_key(resource) {
+            return ClientScriptFlush::default();
+        }
+        let ev = ScriptEvent {
+            name: name.to_owned(),
+            source: None,
+            args,
+        };
+        if let Err(e) = self.runtime.dispatch_event_to_resource(resource, &ev, &self.host) {
+            self.note_script_error(&e);
+        }
+        self.drain_flush()
     }
 
     /// Fires a client-local event (no source player) at every loaded client resource, for
@@ -1666,7 +1730,8 @@ impl ClientResourceManager {
             return self.drain_flush();
         }
         let proximity = sender_id == PlayerId::SERVER && name == "cta:chat:proximity";
-        if self.active_bundles.is_empty() && !proximity {
+        let chat = sender_id == PlayerId::SERVER && name.starts_with("chat:");
+        if self.active_bundles.is_empty() && !proximity && !chat {
             return ClientScriptFlush::default();
         }
         let mut args = match decode_script_args(payload) {
@@ -1681,6 +1746,9 @@ impl ClientResourceManager {
                 }
             }
         };
+        if chat {
+            handle_chat_event("server", name, &args);
+        }
         if name == EVENT_RPC_RESPONSE && sender_id == PlayerId::SERVER {
             if args.len() >= 2
                 && let (ScriptValue::Int(req_i64), ScriptValue::Bool(ok)) = (&args[0], &args[1])
@@ -1814,6 +1882,7 @@ impl ClientResourceManager {
     /// `@<dep>/<path>` imports against already-loaded client bundles and verifying BLAKE3 hashes).
     pub fn load_verified_bundle(&mut self, mut bundle: ResourceBundle) -> Result<(), String> {
         let name = bundle.name().to_owned();
+        let version = bundle.manifest.resource.version.clone();
         if self.active_bundles.contains_key(&name) {
             self.unload_resource(&name);
         }
@@ -2005,7 +2074,7 @@ impl ClientResourceManager {
             // hides unclassified/sensitive NUI frames fail-closed with zero visible flash.
             crate::overlay_d3d12::register_nui_resource_privacy(&name, nui_privacy);
             let hide_now = crate::overlay_d3d12::should_hide_nui_resource(&name);
-            self.nui.set_frame_hidden(&name, hide_now);
+            self.set_nui_frame_hidden(&name, hide_now);
             let _ = self
                 .host
                 .register_owned_handle(&name, OwnedKind::NuiFrame(name.clone()));
@@ -2014,6 +2083,16 @@ impl ClientResourceManager {
                     "nui_mount_err",
                     &format!("resource={name} url={url} err={e}"),
                 );
+                if let americasm_nui::NuiError::FrameLimitExceeded { max } = e {
+                    crate::overlay_d3d12::push_console_log(crate::dev_console::format_line(
+                        crate::dev_console::LogLevel::Warning,
+                        &name,
+                        &format!(
+                            "no NUI page: this server allows {max} NUI pages at once. \
+                             The server owner can raise it with `setr nui_max_frames <1-256>`."
+                        ),
+                    ));
+                }
             }
         }
 
@@ -2045,6 +2124,10 @@ impl ClientResourceManager {
                 self.pending_help_text = Some(h);
             }
         }
+        crate::diag_log::log(
+            "resource_loaded",
+            &format!("resource={name} version={}", version.replace(' ', "_")),
+        );
         Ok(())
     }
 
@@ -2058,6 +2141,14 @@ impl ClientResourceManager {
         )
     }
 
+    fn set_nui_frame_hidden(&mut self, resource: &str, hidden: bool) -> bool {
+        let changed = self.nui.set_frame_hidden(resource, hidden);
+        if changed && hidden {
+            self.host.release_nui_focus(resource);
+        }
+        changed
+    }
+
     fn sync_streamer_nui_visibility_with(
         &mut self,
         streamer_enabled: bool,
@@ -2067,7 +2158,7 @@ impl ClientResourceManager {
         let mut changed = false;
         for frame in frames {
             let hide = should_hide(&frame.resource);
-            if self.nui.set_frame_hidden(&frame.resource, hide) {
+            if self.set_nui_frame_hidden(&frame.resource, hide) {
                 changed = true;
             }
         }
@@ -2178,13 +2269,24 @@ impl ClientResourceManager {
                 held_weapon: lp.held_weapon,
                 vehicles: lp.vehicles.clone(),
                 game_paused: lp.game_paused,
+                radio: lp.radio,
             };
+            crate::script_audio::update_places(
+                &crate::script_audio::Listener {
+                    pos: lp.pos,
+                    heading_deg: lp.heading_deg,
+                    player: local_pid,
+                },
+                &lp.vehicles,
+                &player_map,
+            );
             match &lp.world_env {
                 Some(env) => self.host.set_world_env_snapshot(env.clone()),
                 None => self.host.clear_world_env_snapshot(),
             }
             self.host.set_local_player_snapshot(snap.clone());
             self.runtime.sync_local_player_snapshot(snap);
+            self.runtime.sync_local_armour(lp.armor);
         }
 
         // SYNC-QA-02: replace the full replicated bag cache when the store epoch changes so
@@ -2232,6 +2334,7 @@ impl ClientResourceManager {
                     {
                         continue;
                     }
+                    handle_chat_event(&resource, &name, &args);
                     if handle_core_ui_local_bridge_event(&resource, &name, &args) {
                         continue;
                     }
@@ -2431,10 +2534,17 @@ impl ClientResourceManager {
             if (upd.has_focus || upd.has_cursor)
                 && crate::overlay_d3d12::should_hide_nui_resource(&upd.resource)
             {
+                self.host.release_nui_focus(&upd.resource);
                 continue;
             }
             self.nui
                 .set_nui_focus_for(&upd.resource, upd.has_focus, upd.has_cursor);
+            // Hidden frames and grants during the Shift+Esc lockout are rejected.
+            if (upd.has_focus || upd.has_cursor)
+                && self.nui.focus_owner() != Some(upd.resource.as_str())
+            {
+                self.host.release_nui_focus(&upd.resource);
+            }
             focus_changed = true;
         }
         for ki in self.host.drain_nui_keep_input_updates() {
@@ -2635,6 +2745,38 @@ fn parse_hud_widget_spec_from_lua(
         priority: sv_i32(map, "priority", 50).clamp(0, 200) as u8,
         avoid_collisions: true,
     })
+}
+
+fn handle_chat_event(resource: &str, name: &str, args: &[ScriptValue]) {
+    use crate::overlay_d3d12::{push_incoming_chat, update_chat_suggestion};
+    match (name, args) {
+        ("chat:addMessage", [ScriptValue::Str(text), ..]) => {
+            push_incoming_chat(text.chars().take(512).collect());
+        }
+        ("chat:addMessage", [ScriptValue::Map(message), ..]) => {
+            let Some(ScriptValue::Array(parts)) = message.get("args") else {
+                return;
+            };
+            let mut fields = parts.iter().filter_map(|value| match value {
+                ScriptValue::Str(text) => Some(text.as_str()),
+                _ => None,
+            });
+            let Some(first) = fields.next() else { return };
+            let mut line = first.to_owned();
+            for (index, field) in fields.enumerate() {
+                line.push_str(if index == 0 { ": " } else { " " });
+                line.push_str(field);
+            }
+            push_incoming_chat(line.chars().take(512).collect());
+        }
+        ("chat:addSuggestion", [ScriptValue::Str(command), ScriptValue::Str(help), ..]) => {
+            update_chat_suggestion(resource, command, Some(help));
+        }
+        ("chat:removeSuggestion", [ScriptValue::Str(command), ..]) => {
+            update_chat_suggestion(resource, command, None);
+        }
+        _ => {}
+    }
 }
 
 /// Routes `americasm-core-ui` local Lua bridge events (F01 Palette, F03 Notifications,
@@ -3190,6 +3332,7 @@ fn run_sync_job(
                         author: decl.resource.author,
                         description: decl.resource.description,
                         dependencies: decl.resource.dependencies,
+                        provides: decl.resource.provides,
                     },
                     capabilities: decl.capabilities,
                     imports: ImportsManifest {
@@ -3229,6 +3372,7 @@ fn run_sync_job(
                         author: String::new(),
                         description: String::new(),
                         dependencies: Vec::new(),
+                        provides: Vec::new(),
                     },
                     capabilities: CapabilitiesManifest::default(),
                     imports: ImportsManifest {
@@ -4309,6 +4453,73 @@ mod nui_attach_tests {
     use super::*;
 
     #[test]
+    fn hiding_a_frame_hands_script_and_surface_focus_back_together() {
+        let mut mgr = ClientResourceManager::new();
+        for name in ["selector", "welcome"] {
+            mgr.nui
+                .mount_frame(
+                    name,
+                    &format!("https://americasm-nui.local/{name}/ui/index.html"),
+                    NuiLayer::Modal,
+                )
+                .unwrap();
+            mgr.host.set_nui_focus(name, true, true).unwrap();
+        }
+        mgr.drain_flush();
+        assert!(mgr.sync_streamer_nui_visibility_with(true, |r| r == "welcome"));
+        assert_eq!(mgr.nui.focus_owner(), Some("selector"));
+        assert_eq!(mgr.host.nui_focus_owner().as_deref(), Some("selector"));
+        mgr.host.set_nui_focus("selector", false, false).unwrap();
+        mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), None);
+        assert_eq!(mgr.host.nui_focus_owner(), None);
+    }
+
+    #[test]
+    fn hiding_a_waiting_frame_removes_its_script_lease_too() {
+        let mut mgr = ClientResourceManager::new();
+        for name in ["selector", "welcome"] {
+            mgr.nui
+                .mount_frame(
+                    name,
+                    &format!("https://americasm-nui.local/{name}/ui/index.html"),
+                    NuiLayer::Modal,
+                )
+                .unwrap();
+            mgr.host.set_nui_focus(name, true, true).unwrap();
+        }
+        mgr.drain_flush();
+        assert!(mgr.sync_streamer_nui_visibility_with(true, |r| r == "selector"));
+        assert_eq!(mgr.nui.focus_owner(), Some("welcome"));
+        mgr.host.set_nui_focus("welcome", false, false).unwrap();
+        mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), None);
+        assert_eq!(mgr.host.nui_focus_owner(), None);
+    }
+
+    #[test]
+    fn emergency_focus_lockout_drops_rejected_script_claims() {
+        let mut mgr = ClientResourceManager::new();
+        mgr.host.set_nui_focus("selector", true, true).unwrap();
+        mgr.host.set_nui_focus("welcome", true, true).unwrap();
+        mgr.drain_flush();
+        mgr.emergency_release_nui_focus();
+        mgr.host.set_nui_focus("welcome", true, true).unwrap();
+        mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), None);
+        assert_eq!(mgr.host.nui_focus_owner(), None);
+
+        // Model an expired lockout without making this test sleep for ten seconds.
+        mgr.nui.user_emergency_release_focus_at(
+            Instant::now() - americasm_nui::EMERGENCY_FOCUS_LOCKOUT,
+        );
+        mgr.host.set_nui_focus("welcome", true, true).unwrap();
+        mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), Some("welcome"));
+        assert_eq!(mgr.host.nui_focus_owner().as_deref(), Some("welcome"));
+    }
+
+    #[test]
     fn headless_welcome_keeps_the_request_but_never_captures_input() {
         let mut mgr = ClientResourceManager::new();
         mgr.host
@@ -4939,14 +5150,17 @@ RegisterCommand("spin", function() CreateThread(function() while true do end end
 
 /// Whether a downloaded `[stream]` file belongs in the engine's virtual file table. Only files
 /// under `stream/` with a game asset type go there; anything else a resource streams, such as
-/// the `.ogg` / `.wav` files `PlayPlayerSound` reads straight from the download cache, stays a
-/// plain downloaded file instead of being refused as an unsafe mount.
+/// the `.ogg` / `.wav` files `PlayPlayerSound` and the music `PlayAudioStream` read straight
+/// from the download cache, stays a plain downloaded file instead of being refused as an unsafe
+/// mount.
 fn is_vfs_stream_path(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
     if !lower.starts_with("stream/") {
         return false;
     }
-    let is_sound = lower.ends_with(".ogg") || lower.ends_with(".wav");
+    let is_sound = [".ogg", ".wav", ".mp3", ".m4a", ".aac"]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
     !is_sound || americasm_vfs::AssetCategory::classify_path(rel_path).is_ok()
 }
 
@@ -4961,6 +5175,7 @@ mod vfs_stream_path_tests {
         assert!(!is_vfs_stream_path("sounds/ding.wav"));
         assert!(!is_vfs_stream_path("sounds/loop.ogg"));
         assert!(!is_vfs_stream_path("stream/sounds/ding.wav"));
+        assert!(!is_vfs_stream_path("stream/music/song.mp3"));
     }
 }
 
@@ -5647,4 +5862,27 @@ mod loadscreen_tests {
         assert_eq!(frame(&mgr, "my-load").unwrap().layer, NuiLayer::Loading);
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// Writes one in-game page (NUI) error to `americasm.log` as `[nui_js_error]`. At most 20 lines a
+/// minute so a page stuck in an error loop can't flood the log.
+fn log_nui_js_error(resource: &str, payload_json: &str) {
+    use std::sync::Mutex;
+    static WINDOW: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+    if let Ok(mut w) = WINDOW.lock() {
+        let now = Instant::now();
+        if w.0.is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(60)) {
+            *w = (Some(now), 0);
+        }
+        if w.1 >= 20 {
+            return;
+        }
+        w.1 += 1;
+    }
+    let text: String = payload_json
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(2000)
+        .collect();
+    crate::diag_log::log("nui_js_error", &format!("[{resource}] {text}"));
 }

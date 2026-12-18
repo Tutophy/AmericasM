@@ -216,12 +216,26 @@ local function clearDownedState(pid)
     SetStateBag("player:" .. tostring(pid), "spawn:alive", true, true)
 end
 
+-- The global RevivePlayer (an admin, the console or another resource) clears player:downed
+-- without telling this resource. Such a downed entry is stale: the player is alive again.
+local function revivedElsewhere(pid, entry)
+    if entry == nil or entry.downedAt == nil or type(GetStateBag) ~= "function" then
+        return false
+    end
+    return GetStateBag("player:" .. tostring(pid), "player:downed") ~= true
+end
+
 local function respawnPlayerAtHospital(playerId, forceInstant)
     local pid = parsePlayerId(playerId)
     if pid == nil then
         return false, "invalid player id"
     end
     local entry = downedPlayers[pid]
+    if revivedElsewhere(pid, entry) then
+        -- Never pull a living player to the hospital on an old timer or /respawn.
+        clearDownedState(pid)
+        return false, "you are not incapacitated"
+    end
     local now = os.time()
     if not forceInstant then
         if entry == nil then
@@ -461,6 +475,9 @@ end)
 
 AddEventHandler("playerDied", function(playerId, a, b, c, d, e)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
+    if pid ~= nil and revivedElsewhere(pid, downedPlayers[pid]) then
+        clearDownedState(pid)
+    end
     -- An engine report can arrive after the server death. Keep the first timer and alerts.
     if pid ~= nil and downedPlayers[pid] == nil then
         -- Support both V2.2 6-arg `(victimId, killerId, weaponHash, x, y, z)` and legacy 4-arg `(playerId, x, y, z)`.

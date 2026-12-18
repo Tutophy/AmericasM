@@ -66,6 +66,8 @@ struct Cli {
     audit_log: PathBuf,
 }
 
+const MISSING_API_TOKEN: &str = "missing admin API token: pass --api-token-file <PATH> or set CTA_ADMIN_API_TOKEN. Example: openssl rand -hex 32 > admin_token.txt && chmod 600 admin_token.txt && ./americasm-webpanel --api-token-file admin_token.txt";
+
 fn main() -> Result<()> {
     let filter = EnvFilter::try_from_env("AMERICASM_LOG")
         .or_else(|_| EnvFilter::try_from_env("LARP_LOG"))
@@ -105,7 +107,7 @@ fn main() -> Result<()> {
     };
 
     if api_token.is_empty() {
-        bail!("missing admin API token: pass --api-token-file <PATH> or set CTA_ADMIN_API_TOKEN");
+        bail!(MISSING_API_TOKEN);
     }
 
     let panel_token = if let Some(path) = cli.panel_token_file.as_deref() {
@@ -169,5 +171,19 @@ fn main() -> Result<()> {
     loop {
         server.poll(Instant::now());
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MISSING_API_TOKEN;
+
+    #[test]
+    fn missing_api_token_error_shows_a_working_example() {
+        assert!(MISSING_API_TOKEN.contains("--api-token-file <PATH>"));
+        assert!(MISSING_API_TOKEN.contains("CTA_ADMIN_API_TOKEN"));
+        assert!(MISSING_API_TOKEN.contains("openssl rand -hex 32 > admin_token.txt"));
+        assert!(MISSING_API_TOKEN.contains("chmod 600 admin_token.txt"));
+        assert!(MISSING_API_TOKEN.contains("--api-token-file admin_token.txt"));
     }
 }

@@ -246,6 +246,33 @@ fn startup_error_unknown_key_suggests_closest_valid_key() {
 }
 
 #[test]
+fn startup_public_ip_hint_respects_existing_privacy_setting() {
+    let dir = unique_tmp_dir("privacy_hint");
+    let hint = "server IP is public in the server list; set sv_privacy = true to hide it";
+    for (visibility, setting, expected) in [
+        ("private", "sv_privacy = false", 0),
+        ("public", "sv_privacy = false", 1),
+        ("public-whitelisted", "sv_privacy = false", 1),
+        ("public", "sv_privacy = true", 0),
+        ("public", "", 0),
+    ] {
+        let config = format!(
+            "[visibility]\nvisibility = \"{visibility}\"\n{setting}\n[resources]\nresources_dir = \"missing\"\nenabled_resources = [\"americasm-lib\"]\n"
+        );
+        let path = dir.join("server.toml");
+        fs::write(&path, &config).unwrap();
+        let mut cmd = server_cmd(&dir);
+        cmd.env("RUST_LOG", "warn");
+        let output = run_expect_quick_exit(cmd, Duration::from_secs(5)).unwrap();
+        let log = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(log.contains("missing"), "{log}");
+        assert_eq!(log.matches(hint).count(), expected, "{log}");
+        assert_eq!(fs::read_to_string(path).unwrap(), config);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn startup_error_missing_resources_folder_explains_fix() {
     let dir = unique_tmp_dir("missing_resources_dir");
     fs::write(

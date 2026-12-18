@@ -10,6 +10,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod audio_stream;
 pub mod codec;
 pub mod dsp;
 pub mod engine;

@@ -10,6 +10,12 @@ const BUSY = "The server is busy. Try again in a moment.";
 
   const $ = (id) => document.getElementById(id);
 
+  function asList(value) {
+    if (Array.isArray(value)) return value;
+    if (value && typeof value === "object") return Object.values(value);
+    return [];
+  }
+
   function post(callback, payload) {
     const envelope = { callback: callback, reqId: reqId++, payload: payload || {} };
     if (window.parent && window.parent !== window) {
@@ -101,7 +107,8 @@ const BUSY = "The server is busy. Try again in a moment.";
   function renderSpawns(list) {
     const root = $("spawns");
     root.replaceChildren();
-    if (!list || !list.length) {
+    list = asList(list);
+    if (!list.length) {
       list = [{ id: "", label: "Default arrival", region: "" }];
     }
     list.forEach((sp, i) => {

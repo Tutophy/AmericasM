@@ -350,8 +350,8 @@ impl VoiceRouter {
         (self.call_partner(partner) == Some(id)).then_some(partner)
     }
 
-    /// Sets the players `id`'s proximity voice also reaches at any distance and in any routing
-    /// bucket (empty = none). Drops `id` itself, invalid ids and repeats, and keeps at most
+    /// Sets the players `id`'s proximity voice also reaches at any distance, inside the speaker's
+    /// routing bucket only (empty = none). Drops `id` itself, invalid ids and repeats, and keeps at most
     /// [`MAX_VOICE_TARGETS`].
     pub fn set_voice_targets(&mut self, id: PlayerId, targets: &[PlayerId]) {
         let mut list: Vec<PlayerId> = Vec::with_capacity(targets.len().min(MAX_VOICE_TARGETS));

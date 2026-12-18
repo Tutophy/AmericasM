@@ -549,6 +549,18 @@ impl JustNoScriptHooks {
 
         let scr_thread_run_hook = sfb.scr_thread_run_call_site.and_then(|rva| {
             let site = title_base.wrapping_add(rva);
+            // SAFETY: the call site was resolved from a unique signature whose bytes before the
+            // call are these.
+            match unsafe { crate::script_thread_host::read_slot_offset(site) } {
+                Some(off) => crate::script_thread_host::set_slot_offset(off),
+                None => crate::diag_log::log(
+                    "just_no_script",
+                    &format!(
+                        "script thread slot not found, code before the call: {}",
+                        crate::script_thread_host::code_before_hex(site)
+                    ),
+                ),
+            }
             match unsafe {
                 CallSiteHook::install_before_skippable(site, on_scr_thread_run_before, 0)
             } {
@@ -737,6 +749,7 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
                     }
                 }
             }
+            crate::script_thread_host::note_running();
             return;
         }
         let stopped = if PARK_BLOCKED_SCRIPTS.load(Ordering::Relaxed) {
@@ -744,6 +757,10 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
         } else {
             suppress_vm_context_if_blocked(r.rcx as usize, true)
         };
+        if stopped.is_none() {
+            // This script runs: what client scripts make can be filed under it this tick.
+            crate::script_thread_host::note_running();
+        }
         if let Some(prog_hash) = stopped {
             r.skip_call = 1;
             note_script_stopped(prog_hash);

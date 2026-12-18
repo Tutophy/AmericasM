@@ -91,32 +91,54 @@ impl ResourceOwnershipRegistry {
         handle
     }
 
-    /// Acquires the exclusive NUI focus lease for `resource`, revoking any previous focus lease
-    /// held by another or the same resource so only one owner holds focus at a time.
+    /// Acquires the NUI focus lease for `resource`, making it the focus owner. Only one owner
+    /// holds focus at a time; an earlier holder keeps a waiting lease and gets focus back when
+    /// the newer owner releases (see [`Self::release_nui_focus`]).
     pub fn acquire_nui_focus(&mut self, resource: &str) -> OwnedHandle {
-        if let Some(prev_owner) = self.nui_focus_owner.clone() {
-            let _ = self.remove_matching(&prev_owner, |k| matches!(k, OwnedKind::NuiFocusLease));
-        }
+        let _ = self.remove_matching(resource, |k| matches!(k, OwnedKind::NuiFocusLease));
         self.register(resource, OwnedKind::NuiFocusLease)
     }
 
-    /// Explicitly releases the NUI focus lease if currently held by `resource`.
+    /// Releases `resource`'s NUI focus lease. When it was the owner, focus passes to the most
+    /// recent other lease holder, if any.
     pub fn release_nui_focus(&mut self, resource: &str) -> bool {
-        let removed = self.remove_matching(resource, |k| matches!(k, OwnedKind::NuiFocusLease));
-        if self
+        let was_owner = self
             .nui_focus_owner
             .as_deref()
-            .is_some_and(|owner| owner == resource)
-        {
-            self.nui_focus_owner = None;
+            .is_some_and(|owner| owner == resource);
+        let removed = self.remove_matching(resource, |k| matches!(k, OwnedKind::NuiFocusLease));
+        if was_owner {
             return true;
         }
         !removed.is_empty()
     }
 
+    /// Hands the NUI focus to the holder of the newest remaining lease (none when no lease is
+    /// left). Called after the owner's lease went away.
+    fn refocus_latest_lease(&mut self) {
+        self.nui_focus_owner = self
+            .entries
+            .values()
+            .rev()
+            .find(|(_, kind)| matches!(kind, OwnedKind::NuiFocusLease))
+            .map(|(owner, _)| Arc::clone(owner));
+    }
+
     /// Returns the name of the resource currently holding the NUI focus lease, if any.
     pub fn nui_focus_owner(&self) -> Option<&str> {
         self.nui_focus_owner.as_deref()
+    }
+
+    /// Include waiting leases so a pending release can reveal the previous holder.
+    pub(crate) fn nui_focus_holders(&self) -> Vec<Arc<str>> {
+        if self.nui_focus_owner.is_none() {
+            return Vec::new();
+        }
+        self.entries
+            .values()
+            .filter(|(_, kind)| matches!(kind, OwnedKind::NuiFocusLease))
+            .map(|(owner, _)| Arc::clone(owner))
+            .collect()
     }
 
     /// Unregisters a single handle owned by `resource` (refuses cross-resource tampering).
@@ -141,7 +163,7 @@ impl ResourceOwnershipRegistry {
                 .as_deref()
                 .is_some_and(|o| o == resource)
         {
-            self.nui_focus_owner = None;
+            self.refocus_latest_lease();
         }
         Some(kind)
     }
@@ -158,6 +180,7 @@ impl ResourceOwnershipRegistry {
         };
         let mut removed = Vec::new();
         let mut kept = Vec::with_capacity(handles.len());
+        let mut refocus = false;
         for &h in handles.iter() {
             if let Some((_, kind)) = self.entries.get(&h)
                 && pred(kind)
@@ -170,6 +193,7 @@ impl ResourceOwnershipRegistry {
                             .is_some_and(|o| o == resource)
                     {
                         self.nui_focus_owner = None;
+                        refocus = true;
                     }
                     removed.push((h, owned_kind));
                 }
@@ -182,13 +206,17 @@ impl ResourceOwnershipRegistry {
         } else {
             *handles = kept;
         }
+        if refocus {
+            self.refocus_latest_lease();
+        }
         removed
     }
 
     /// Atomically and deterministically disposes EVERY handle owned by `resource`.
     ///
-    /// If `resource` held the NUI focus lease, immediately clears `nui_focus_owner` and sets
-    /// `report.released_nui_focus = true` so a crashing/stopped resource can never trap input.
+    /// If `resource` held the NUI focus lease, immediately passes `nui_focus_owner` to the newest
+    /// remaining lease holder (or none) and sets `report.released_nui_focus = true` so a
+    /// crashing/stopped resource can never trap input.
     pub fn dispose_resource(&mut self, resource: &str) -> DisposalReport {
         let owner_key: Arc<str> = Arc::from(resource);
         let mut disposed = Vec::new();
@@ -210,7 +238,7 @@ impl ResourceOwnershipRegistry {
             .as_deref()
             .is_some_and(|o| o == resource)
         {
-            self.nui_focus_owner = None;
+            self.refocus_latest_lease();
             released_nui_focus = true;
         }
 
