@@ -15,6 +15,8 @@ pub mod combat_sync;
 pub mod compat;
 pub mod config;
 pub mod crypto;
+pub mod explosion_sync;
+pub mod facet;
 pub mod game_weapons;
 pub mod identity;
 pub mod impair;
@@ -34,8 +36,6 @@ pub mod staff;
 pub mod state_bag;
 pub mod sync;
 pub mod types;
-pub mod explosion_sync;
-pub mod facet;
 pub mod vehicle_condition;
 pub mod vehicle_deform;
 pub mod vehicle_ext;
@@ -60,13 +60,11 @@ pub use asi_sign::{
 pub use browser::{
     DEFAULT_MASTERLIST_PORT, HEARTBEAT_MAX_SKEW_SECS, LanServerEntry, MAX_SERVER_DESCRIPTION_CHARS,
     MAX_SERVER_DISCORD_URL_LEN, MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN,
-    ServerListing, ServerLocale, ServerMetadata, ServerPrivacy,
-    SignedHeartbeat, discover_lan_servers, normalize_language_tag, parse_server_locale,
-    encode_server_listings_json, encode_server_listings_json_verified,
-    encode_server_listings_json_with, parse_server_listings_json,
-    parse_server_listings_with_links,
-    parse_verified_endpoints_json, sanitize_discord_invite_url,
-    sanitize_https_public_url, sanitize_server_description,
+    ServerListing, ServerLocale, ServerMetadata, ServerPrivacy, SignedHeartbeat,
+    discover_lan_servers, encode_server_listings_json, encode_server_listings_json_verified,
+    encode_server_listings_json_with, normalize_language_tag, parse_server_listings_json,
+    parse_server_listings_with_links, parse_server_locale, parse_verified_endpoints_json,
+    sanitize_discord_invite_url, sanitize_https_public_url, sanitize_server_description,
 };
 pub use client::{
     ClientEvent, ClientSession, ClientSummary, ClientTransport, ConnectionStatus,
@@ -99,10 +97,10 @@ pub use crypto::{
     MAX_WIRE_PACKET_SIZE, MIN_DISCOVER_FRAME_BYTES, RELEASE_VERSION, ReplayWindow,
     ServerHandshakeContext, ServerHandshakeResult, SessionCipher, TofuError, TofuOutcome,
     client_finish_handshake, decode_ed25519_pubkey_hex, encode_client_auth,
-    encode_client_auth_with_reconnect_token, encode_client_hello,
-    encode_discover_request, encode_discover_response, encode_ed25519_pubkey_hex,
-    encode_handshake_reject, encode_server_challenge, encode_server_hello, generate_random_8,
-    generate_x25519_keypair, handshake_transcript_hash, handshake_transcript_hash_with_context,
+    encode_client_auth_with_reconnect_token, encode_client_hello, encode_discover_request,
+    encode_discover_response, encode_ed25519_pubkey_hex, encode_handshake_reject,
+    encode_server_challenge, encode_server_hello, generate_random_8, generate_x25519_keypair,
+    handshake_transcript_hash, handshake_transcript_hash_with_context,
     parse_client_auth_reconnect_token, parse_lmp2_frame, server_hello_digest,
 };
 pub use identity::{
@@ -119,29 +117,12 @@ pub use lmp3::{
     EVENT_LMP3_BAG_PRUNE, EVENT_LMP3_ENTITY_SPAWN_ACK, EVENT_LMP3_OWNERSHIP_EPOCH,
     EVENT_LMP3_RECONNECT_TOKEN, EVENT_LMP3_SERVER_RESTARTING, EVENT_LMP3_VEHICLE_EPOCH_UPDATE,
     LMP3_CAP_TLV_LEN, LMP3_CAP_TLV_MAGIC, LMP3_RECONNECT_TOKEN_TRAILER_MAGIC, LMP3_VERSION,
-    Lmp3Capabilities,
-    MAX_BAG_PRUNE_TARGETS_PER_EVENT, MAX_ENTITY_SPAWN_ACKS_PER_EVENT,
+    Lmp3Capabilities, MAX_BAG_PRUNE_TARGETS_PER_EVENT, MAX_ENTITY_SPAWN_ACKS_PER_EVENT,
     MAX_RECONNECT_TOKEN_IDENTITY_LEN, MAX_SERVER_RESTART_REASON_LEN, OwnershipEpochWire,
     ProtocolNegotiation, RECONNECT_TOKEN_DOMAIN, ReconnectPriorityToken, ServerRestarting,
     VehicleEpochUpdateWire, decode_capability_tlv, decode_entity_spawn_ack_payload,
     decode_scoped_bag_prune_payload, encode_capability_tlv, encode_entity_spawn_ack_payloads,
     encode_scoped_bag_prune_payloads, negotiate_capabilities, negotiate_protocol,
-};
-pub use vehicle_ext::{
-    EVENT_LMP3_VEHICLE_EXT, MAX_VEHICLE_PLATE_LEN, VehicleExtendedDelta, VehicleExtendedState,
-    VehicleLookRecipe, normalize_rage9_vehicle_health, sanitize_vehicle_plate, veh_ext_dirty,
-};
-pub use weapon_drops::{
-    DEFAULT_WEAPON_DROP_EXPIRY_SECS, DEFAULT_WEAPON_DROP_PROP_MODEL_NAME,
-    EVENT_WEAPON_DROP_REMOVE, EVENT_WEAPON_DROP_REQUEST, EVENT_WEAPON_DROP_SPAWN,
-    EVENT_WEAPON_DROP_SYNC, EVENT_WEAPON_PICKUP_DENIED, EVENT_WEAPON_PICKUP_REQUEST,
-    MAX_WEAPON_DROP_AMMO,
-    MAX_WEAPON_DROP_ATTACHMENTS, MAX_WEAPON_DROP_SYNC_CHUNK_BYTES, MIN_WEAPON_DROP_EXPIRY_SECS,
-    WEAPON_DROP_TAG_DIST_M, WEAPON_DROP_WIRE_VERSION, WEAPON_PICKUP_RANGE_M, WeaponDrop,
-    WeaponDropRemove, WeaponDropRemoveReason, WeaponDropRequest, WeaponDropSyncChunk,
-    WeaponPickupDenied, WeaponPickupDeniedReason, WeaponPickupRequest,
-    default_weapon_drop_prop_model, encode_weapon_drop_sync_chunks,
-    is_within_pickup_range, sanitize_attachments,
 };
 pub use net_timeline::{
     MAX_RELAY_EXTRAPOLATION_MS, RENDER_DELAY_MAX_MS, RENDER_DELAY_MIN_MS, RenderClock,
@@ -168,8 +149,8 @@ pub use presentation::{
     MAX_PRESENTATION_WIRE_BYTES, PRESENTATION_RTT_WINDOW, PRESENTATION_WIRE_VERSION,
     PresentationCancelReason, PresentationCodecError, PresentationControlCaps,
     PresentationEventSpec, PresentationFrameEvent, PresentationHookSample, PresentationKind,
-    PresentationPlayerStats, PresentationTimelinePlayer, PresentationWireMsg,
-    evaluate_hook_sample, negotiate_presentation_capabilities, peer_supports_presentation_sync,
+    PresentationPlayerStats, PresentationTimelinePlayer, PresentationWireMsg, evaluate_hook_sample,
+    negotiate_presentation_capabilities, peer_supports_presentation_sync,
 };
 pub use quant::{
     DELTA_FRAME_HEADER_SIZE, DELTA_POS16_MAX_METERS, DeltaPos16, EntityDelta, EntityDeltaFrame,
@@ -195,11 +176,10 @@ pub use shared_npc::{
     LocalNpcEntry, MAX_NPC_ASSIGNS_PER_EVENT, MAX_NPC_COORD_ABS, MAX_NPC_DESPAWNS_PER_EVENT,
     MAX_NPC_SPEED_MPS, MAX_NPCS_PER_LOCAL_BATCH, MAX_NPCS_PER_SNAPSHOT_PACKET,
     MAX_OWNED_NPCS_PER_PLAYER, NpcAssignment, NpcDamageWire, SHARED_NPC_MIGRATION_HYSTERESIS_M,
-    SHARED_NPC_OWNER_STALE_SECS,
-    SHARED_NPC_SCOPE_RADIUS_M, SharedNpcState, decode_npc_assignments, decode_npc_despawns,
-    encode_npc_assignments, encode_npc_despawns, npc_flags, npc_vel_is_nonzero,
-    pack_npc_heading_i16, pack_npc_pos_9b, pack_npc_vel_6b, unpack_npc_heading_i16,
-    unpack_npc_pos_9b, unpack_npc_vel_6b,
+    SHARED_NPC_OWNER_STALE_SECS, SHARED_NPC_SCOPE_RADIUS_M, SharedNpcState, decode_npc_assignments,
+    decode_npc_despawns, encode_npc_assignments, encode_npc_despawns, npc_flags,
+    npc_vel_is_nonzero, pack_npc_heading_i16, pack_npc_pos_9b, pack_npc_vel_6b,
+    unpack_npc_heading_i16, unpack_npc_pos_9b, unpack_npc_vel_6b,
 };
 pub use state_bag::{
     BagTarget, BagValue, MAX_BAG_BYTES_LEN, MAX_BAG_KEY_LEN, MAX_BAG_STR_LEN,
@@ -207,11 +187,11 @@ pub use state_bag::{
     MAX_STATE_BAG_ENTRIES, StateBagDelta, StateBagError, StateBagStore,
 };
 pub use sync::{
-    AnimSync, AppearanceSetting, CharacterAppearance, CharacterCreateRequest, CharacterResult, DamageAck, DoorState,
-    MAX_VEHICLE_SEATS, MAX_VEHICLES_PER_SNAPSHOT_PACKET, MAX_VOICE_PAYLOAD_BYTES,
-    OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, ShopKind, ShopZone,
-    VehicleInputs, VehicleState, VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState,
-    vehicle_flags,
+    AnimSync, AppearanceSetting, CharacterAppearance, CharacterCreateRequest, CharacterResult,
+    DamageAck, DoorState, MAX_VEHICLE_SEATS, MAX_VEHICLES_PER_SNAPSHOT_PACKET,
+    MAX_VOICE_PAYLOAD_BYTES, OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest,
+    ShopKind, ShopZone, VehicleInputs, VehicleState, VoiceFrame, VoiceRange, WeaponFireEvent,
+    WorldEnvState, vehicle_flags,
 };
 pub use types::{
     BotMode, DEFAULT_MAX_PLAYERS, DEFAULT_PORT, EVENT_ADMIN_BOT_ADD, EVENT_ADMIN_BOT_CLEAR,
@@ -227,6 +207,21 @@ pub use types::{
     decode_admin_bot_add, decode_vehicle_removed, encode_admin_bot_add, encode_vehicle_removed,
     header_flags, hidden_from_others, npc_model_for_index, npc_model_name, player_flags,
     protocol_version_supported,
+};
+pub use vehicle_ext::{
+    EVENT_LMP3_VEHICLE_EXT, MAX_VEHICLE_PLATE_LEN, VehicleExtendedDelta, VehicleExtendedState,
+    VehicleLookRecipe, normalize_rage9_vehicle_health, sanitize_vehicle_plate, veh_ext_dirty,
+};
+pub use weapon_drops::{
+    DEFAULT_WEAPON_DROP_EXPIRY_SECS, DEFAULT_WEAPON_DROP_PROP_MODEL_NAME, EVENT_WEAPON_DROP_REMOVE,
+    EVENT_WEAPON_DROP_REQUEST, EVENT_WEAPON_DROP_SPAWN, EVENT_WEAPON_DROP_SYNC,
+    EVENT_WEAPON_PICKUP_DENIED, EVENT_WEAPON_PICKUP_REQUEST, MAX_WEAPON_DROP_AMMO,
+    MAX_WEAPON_DROP_ATTACHMENTS, MAX_WEAPON_DROP_SYNC_CHUNK_BYTES, MIN_WEAPON_DROP_EXPIRY_SECS,
+    WEAPON_DROP_TAG_DIST_M, WEAPON_DROP_WIRE_VERSION, WEAPON_PICKUP_RANGE_M, WeaponDrop,
+    WeaponDropRemove, WeaponDropRemoveReason, WeaponDropRequest, WeaponDropSyncChunk,
+    WeaponPickupDenied, WeaponPickupDeniedReason, WeaponPickupRequest,
+    default_weapon_drop_prop_model, encode_weapon_drop_sync_chunks, is_within_pickup_range,
+    sanitize_attachments,
 };
 
 /// Where the Character Creator stands a new player's ped while they make their character:
@@ -340,10 +335,16 @@ mod landing_tests {
         assert!(!hidden_from_others(street, 0));
         assert!(!hidden_from_others(street, player_flags::SPRINTING));
         assert!(hidden_from_others(street, player_flags::LOADING));
-        assert!(hidden_from_others(street, player_flags::LOADING | player_flags::IN_VEHICLE));
+        assert!(hidden_from_others(
+            street,
+            player_flags::LOADING | player_flags::IN_VEHICLE
+        ));
         assert_eq!(player_flags::LOADING & player_flags::ACTIONS, 0);
         assert!(hidden_from_others(street, player_flags::STAFF_HIDDEN));
-        assert_eq!(player_flags::STAFF_HIDDEN & (player_flags::ACTIONS | player_flags::LOADING), 0);
+        assert_eq!(
+            player_flags::STAFF_HIDDEN & (player_flags::ACTIONS | player_flags::LOADING),
+            0
+        );
     }
 
     #[test]
