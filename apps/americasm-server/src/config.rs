@@ -10,8 +10,8 @@ use std::str::FromStr;
 use americasm_proto::{
     BotMode, DEFAULT_GAME_BUILD_HASH, DEFAULT_PORT, MAX_ALLOWED_PLAYERS, MAX_RESOURCES_IN_WELCOME,
     MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN, ServerLocale, ServerMetadata,
-    ServerPrivacy, ServerProfile, parse_server_locale, sanitize_discord_invite_url, sanitize_https_public_url,
-    sanitize_server_description,
+    ServerPrivacy, ServerProfile, parse_server_locale, sanitize_discord_invite_url,
+    sanitize_https_public_url, sanitize_server_description,
 };
 use americasm_scripting::{parse_ace_principal_spec, parse_ace_rule_spec};
 
@@ -177,7 +177,8 @@ pub(crate) fn stage_starter(path: Option<&Path>, preset: WorldPreset) -> (u16, S
         collect_toml_kv_lines(&existing)
             .iter()
             .any(|(section, key, value)| {
-                if section == "replicated_convars" && unquote(key).eq_ignore_ascii_case("world_preset")
+                if section == "replicated_convars"
+                    && unquote(key).eq_ignore_ascii_case("world_preset")
                 {
                     return true;
                 }
@@ -200,7 +201,8 @@ pub(crate) fn stage_starter(path: Option<&Path>, preset: WorldPreset) -> (u16, S
     {
         return (
             409,
-            r#"{"error":"Custom startup settings detected. Edit the config file directly."}"#.into(),
+            r#"{"error":"Custom startup settings detected. Edit the config file directly."}"#
+                .into(),
         );
     }
     let resources = preset
@@ -1317,9 +1319,8 @@ pub fn format_startup_summary_card(
 }
 
 /// Formats the startup summary card with an optional bound TCP resource asset port.
-/// Only advertises `+ TCP <port> (resource assets)` when `asset_port` is `Some(...)`.
 #[allow(clippy::too_many_arguments)]
-pub fn format_startup_summary_card_with_asset_port(
+fn format_startup_summary_card_with_version(
     server_name: &str,
     join_addr: &str,
     asset_port: Option<u16>,
@@ -1330,6 +1331,7 @@ pub fn format_startup_summary_card_with_asset_port(
     max_players: u16,
     profile: ServerProfile,
     onesync_mode: OneSyncPopulationMode,
+    version: &str,
 ) -> String {
     let udp_port = parse_bind_port(join_addr, DEFAULT_PORT);
     let hosting_lines = match asset_port {
@@ -1350,6 +1352,13 @@ pub fn format_startup_summary_card_with_asset_port(
     let db_line = db_path
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "in-memory".to_owned());
+
+    let prerelease_warning = if americasm_proto::compat::is_prerelease_version(version) {
+        format!("|  WARNING           : PRERELEASE BUILD ({version})\n")
+    } else {
+        String::new()
+    };
+
     format!(
         "\
 +----------------------------------------------------------------------+
@@ -1361,13 +1370,42 @@ pub fn format_startup_summary_card_with_asset_port(
 |  Web Admin Panel  : {panel_line}
 |  Admin Token File : {token_line}
 |  Database         : {db_line}
-|  Resources Loaded : {resources_loaded} running
+{prerelease_warning}|  Resources Loaded : {resources_loaded} running
 |  Capacity / Mode  : {max_players} max players ({profile}, OneSync: {onesync_mode})
 |  Quick Commands   : status | players | resources | restart <res> | quit
 +----------------------------------------------------------------------+"
     )
 }
 
+/// Formats the startup summary card with an optional bound TCP resource asset port.
+/// Only advertises `+ TCP <port> (resource assets)` when `asset_port` is `Some(...)`.
+#[allow(clippy::too_many_arguments)]
+pub fn format_startup_summary_card_with_asset_port(
+    server_name: &str,
+    join_addr: &str,
+    asset_port: Option<u16>,
+    web_panel_url: Option<&str>,
+    token_path: Option<&Path>,
+    db_path: Option<&Path>,
+    resources_loaded: usize,
+    max_players: u16,
+    profile: ServerProfile,
+    onesync_mode: OneSyncPopulationMode,
+) -> String {
+    format_startup_summary_card_with_version(
+        server_name,
+        join_addr,
+        asset_port,
+        web_panel_url,
+        token_path,
+        db_path,
+        resources_loaded,
+        max_players,
+        profile,
+        onesync_mode,
+        env!("CARGO_PKG_VERSION"),
+    )
+}
 /// Atomically creates a default `server.toml` at `path` if it does not already exist.
 /// Returns `Ok(true)` if a new file was written, or `Ok(false)` if it already existed.
 pub fn write_default_server_toml(path: &Path) -> io::Result<bool> {
@@ -1848,7 +1886,9 @@ pub(crate) fn validate_typed_toml_value(
             if !unq.parse::<f32>().is_ok_and(f32::is_finite) {
                 return Err(err(
                     "a number between 0.0 and 1.0",
-                    format!("Set '{key}' to a decimal between 0.0 and 1.0 (for example: {key} = 1.0)."),
+                    format!(
+                        "Set '{key}' to a decimal between 0.0 and 1.0 (for example: {key} = 1.0)."
+                    ),
                 ));
             }
         }
@@ -2169,7 +2209,14 @@ pub fn validate_server_toml(file_label: &str, text: &str) -> Result<ServerConfig
         }
 
         if !val.starts_with('[') || current_section == "scripting" {
-            validate_typed_toml_value(file_label, &current_section, &key_lc, val, line_no, val_col)?;
+            validate_typed_toml_value(
+                file_label,
+                &current_section,
+                &key_lc,
+                val,
+                line_no,
+                val_col,
+            )?;
         }
     }
 
@@ -4408,11 +4455,13 @@ mod tests {
         assert_eq!(mode(&db), 0o600);
         assert_eq!(mode(&dir.join("server.db-wal")), 0o600);
         drop(conn);
-        let backup = crate::db::backup_sqlite_database_named(&db, &dir.join("backups"), "b.db")
-            .unwrap();
+        let backup =
+            crate::db::backup_sqlite_database_named(&db, &dir.join("backups"), "b.db").unwrap();
         assert_eq!(mode(&backup), 0o600);
         let check = rusqlite::Connection::open(&backup).unwrap();
-        let n: i64 = check.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        let n: i64 = check
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 1);
         // An existing database keeps its mode, and in-memory paths are left alone.
         fs::set_permissions(&db, fs::Permissions::from_mode(0o640)).unwrap();
@@ -4672,7 +4721,10 @@ mod tests {
         assert_eq!(cfg.max_players, 64);
         assert_eq!(cfg.tick_rate_hz, 25);
         assert_eq!(cfg.visibility, ServerVisibility::Public);
-        assert_eq!(cfg.masterlist_url.as_deref(), Some(DEFAULT_PUBLIC_MASTERLIST_URL));
+        assert_eq!(
+            cfg.masterlist_url.as_deref(),
+            Some(DEFAULT_PUBLIC_MASTERLIST_URL)
+        );
         assert!(!cfg.whitelist_only);
         assert_eq!(cfg.preset, WorldPreset::Freeroam);
         assert!(cfg.enable_police);
@@ -4829,6 +4881,46 @@ disabled_resources = ["americasm-economy"]
         let _ = fs::remove_dir(&tmp_dir);
     }
 
+    #[test]
+    fn startup_summary_card_warns_for_prerelease_versions_only() {
+        let stable_card = format_startup_summary_card_with_version(
+            "Test Server",
+            "0.0.0.0:30120",
+            Some(30122),
+            None,
+            None,
+            None,
+            5,
+            32,
+            ServerProfile::High,
+            OneSyncPopulationMode::Vehicles,
+            "3.6.0",
+        );
+
+        assert!(
+            !stable_card.contains("PRERELEASE BUILD"),
+            "Stable versions must not display a prerelease warning:\n{stable_card}"
+        );
+
+        let prerelease_card = format_startup_summary_card_with_version(
+            "Test Server",
+            "0.0.0.0:30120",
+            Some(30122),
+            None,
+            None,
+            None,
+            5,
+            32,
+            ServerProfile::High,
+            OneSyncPopulationMode::Vehicles,
+            "3.6.1-exp.42",
+        );
+
+        assert!(
+            prerelease_card.contains("WARNING           : PRERELEASE BUILD (3.6.1-exp.42)"),
+            "Prerelease versions must display their version in the warning:\n{prerelease_card}"
+        );
+    }
     #[test]
     fn v2_polish_step7_port_forwarding_card_and_wanted_police_defaults() {
         // 1. Port-forwarding clarity in Startup Summary Card & helper & /setup wizard.
@@ -5214,7 +5306,10 @@ discord = "https://discord.gg/portwatch2"
             meta.description.as_deref(),
             Some("Coastal roleplay with custom jobs & housing.")
         );
-        assert_eq!(meta.website.as_deref(), Some("https://portwatch.example.com"));
+        assert_eq!(
+            meta.website.as_deref(),
+            Some("https://portwatch.example.com")
+        );
         assert_eq!(
             meta.discord.as_deref(),
             Some("https://discord.gg/portwatch2")
@@ -5240,15 +5335,30 @@ discord = "https://discord.com/channels/1/2"
     #[test]
     fn directory_privacy_defaults_to_join_links_and_accepts_explicit_opt_out() {
         assert!(ServerConfig::default().server_privacy().hide_endpoint);
-        assert!(ServerConfig::parse_toml(DEFAULT_SERVER_TOML).server_privacy().hide_endpoint);
-        assert!(!ServerConfig::parse_cfg("sv_privacy false\n").server_privacy().hide_endpoint);
-        assert!(!ServerConfig::parse_toml("sv_privacy = false\n").server_privacy().hide_endpoint);
+        assert!(
+            ServerConfig::parse_toml(DEFAULT_SERVER_TOML)
+                .server_privacy()
+                .hide_endpoint
+        );
+        assert!(
+            !ServerConfig::parse_cfg("sv_privacy false\n")
+                .server_privacy()
+                .hide_endpoint
+        );
+        assert!(
+            !ServerConfig::parse_toml("sv_privacy = false\n")
+                .server_privacy()
+                .hide_endpoint
+        );
     }
 
     #[test]
     fn sets_locale_is_one_language_tag_or_international() {
         let locale = |c: &ServerConfig| server_locale_from(c.locale_setting());
-        assert_eq!(locale(&ServerConfig::default()), (ServerLocale::default(), None));
+        assert_eq!(
+            locale(&ServerConfig::default()),
+            (ServerLocale::default(), None)
+        );
         assert_eq!(
             locale(&ServerConfig::parse_toml(DEFAULT_SERVER_TOML)),
             (ServerLocale::default(), None)
@@ -5270,7 +5380,10 @@ discord = "https://discord.com/channels/1/2"
                 "sets locale must be ONE language tag such as pt-BR; got 'pt-BR,en-US'. The server will be listed as International."
             )
         );
-        assert_eq!(server_locale_from(Some("  ")), (ServerLocale::default(), None));
+        assert_eq!(
+            server_locale_from(Some("  ")),
+            (ServerLocale::default(), None)
+        );
     }
 
     #[test]

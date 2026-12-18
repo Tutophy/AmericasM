@@ -318,9 +318,30 @@ fn short_record(needed: usize, remaining: usize) -> CodecError {
     CodecError::Truncated { needed, remaining }
 }
 
+/// Returns whether a package version contains a non-empty SemVer prerelease identifier.
+pub fn is_prerelease_version(version: &str) -> bool {
+    let version_without_build_metadata = version
+        .split_once('+')
+        .map_or(version, |(version, _)| version);
+
+    version_without_build_metadata
+        .split_once('-')
+        .is_some_and(|(_, prerelease)| !prerelease.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_prerelease_versions_and_ignores_build_metadata() {
+        assert!(!is_prerelease_version("3.6.0"));
+        assert!(is_prerelease_version("3.6.1-exp.42"));
+        assert!(is_prerelease_version("3.6.1-rc.1"));
+        assert!(!is_prerelease_version("3.6.0+abc"));
+        assert!(is_prerelease_version("3.6.1-rc.1+abc"));
+        assert!(!is_prerelease_version("3.6.0-"));
+    }
 
     #[test]
     fn local_build_info_round_trips() {
